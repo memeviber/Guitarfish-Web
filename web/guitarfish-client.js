@@ -14,8 +14,8 @@ const TIERS = [
 ];
 const REVIEW_SEARCH_OPTIONS = { depth: 12, nodes: 500_000 };
 const BRILLIANT_MAX_CP_LOSS = 50;
-const BRILLIANT_MIN_EXPECTED_POINTS = 0.4;
-const BRILLIANT_MAX_EXPECTED_POINTS = 0.9;
+const BRILLIANT_MIN_CRITICAL_LOSS = 0.1;
+const BRILLIANT_ALREADY_WINNING_CP = 700;
 
 const sideSign = (cp, turn) => (turn === 'w' ? cp : -cp);
 
@@ -120,7 +120,7 @@ export class GuitarfishClient {
   async reviewGame(positions, onProgress) {
     await this.readyPromise;
     const id = `review-${Date.now()}-${this.nextId}`;
-    const search = (fen, hist = []) => this.analyze(fen, hist, REVIEW_SEARCH_OPTIONS);
+    const search = (fen, hist = [], options = REVIEW_SEARCH_OPTIONS) => this.analyze(fen, hist, options);
     const items = [];
     const acc = { w: [], b: [] };
     let next = null; // Reuse the post-move search as the next position's best-line search.
@@ -132,11 +132,17 @@ export class GuitarfishClient {
       const bestCp = toCentipawns(best);
       const bestEp = expectedPoints(best);
       let played = { cp: bestCp, type: best.scoreType, value: best.scoreValue, ep: bestEp };
-      const pieceSacrifice = p.playedMove === best.bestMove
+      const brilliantCandidate = p.playedMove === best.bestMove
         && !p.checkmateAfter
         && !p.drawAfter
-        && bestEp >= BRILLIANT_MIN_EXPECTED_POINTS
-        && bestEp < BRILLIANT_MAX_EXPECTED_POINTS
+        && !p.forced
+        && !p.inCheck
+        && !p.isPromotion
+        && !p.freeCapture
+        && !(best.scoreType === 'mate' && best.scoreValue > 0)
+        && bestCp < BRILLIANT_ALREADY_WINNING_CP
+        && bestCp >= 0;
+      const pieceSacrifice = brilliantCandidate
         && (await this.evalSacrifice(p.fen, p.playedMove)).isPieceSacrifice;
 
       if (p.checkmateAfter) {
@@ -150,10 +156,24 @@ export class GuitarfishClient {
 
       const loss = Math.max(0, bestEp - played.ep);
       const cpLoss = Math.max(0, bestCp - played.cp);
+      let criticalLoss = 0;
+      if (pieceSacrifice && played.cp >= 0 && !(played.type === 'mate' && played.value > 0)) {
+        const alternatives = (await this.legalMoves(p.fen)).filter((move) => move !== best.bestMove);
+        if (alternatives.length) {
+          const second = await search(p.fen, p.historyMoves, {
+            ...REVIEW_SEARCH_OPTIONS,
+            rootMoves: alternatives,
+          });
+          const secondIsWinning = second.scoreType === 'mate'
+            ? second.scoreValue > 0
+            : second.scoreValue >= BRILLIANT_ALREADY_WINNING_CP;
+          if (!secondIsWinning) criticalLoss = Math.max(0, bestEp - expectedPoints(second));
+        }
+      }
       const brilliant = pieceSacrifice
         && loss < 0.01
         && cpLoss <= BRILLIANT_MAX_CP_LOSS
-        && played.ep >= BRILLIANT_MIN_EXPECTED_POINTS;
+        && criticalLoss >= BRILLIANT_MIN_CRITICAL_LOSS;
       const great = !brilliant
         && loss < 0.01
         && cpLoss <= 20

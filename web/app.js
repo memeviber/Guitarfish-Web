@@ -20,12 +20,60 @@ try {
 import { GuitarfishClient } from './guitarfish-client.js';
 
 // Load the standard Cburnett Staunton SVG set from Lichess's static assets.
-const PIECE_SVG_URL = (pieceCode) =>
+const PIECE_CODES = ['wp', 'wn', 'wb', 'wr', 'wq', 'wk', 'bp', 'bn', 'bb', 'br', 'bq', 'bk'];
+const PIECE_RASTER_SIZE = 256;
+const pieceUrlCache = new Map();
+const rawPieceUrl = (pieceCode) =>
   `https://lichess1.org/assets/piece/cburnett/${pieceCode[0]}${pieceCode[1].toUpperCase()}.svg`;
+const PIECE_IMAGE_URL = (pieceCode) => pieceUrlCache.get(pieceCode) || rawPieceUrl(pieceCode);
+
+async function createHighResolutionPieceUrl(pieceCode) {
+  const response = await fetch(rawPieceUrl(pieceCode));
+  if (!response.ok) throw new Error(`Could not load ${pieceCode}: HTTP ${response.status}`);
+
+  const sourceUrl = URL.createObjectURL(await response.blob());
+  try {
+    const source = new Image();
+    source.src = sourceUrl;
+    await source.decode();
+
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = PIECE_RASTER_SIZE;
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('Could not create a canvas context for chess pieces');
+    context.drawImage(source, 0, 0, PIECE_RASTER_SIZE, PIECE_RASTER_SIZE);
+
+    const png = await new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error(`Could not rasterize ${pieceCode}`));
+      }, 'image/png');
+    });
+    return URL.createObjectURL(png);
+  } finally {
+    URL.revokeObjectURL(sourceUrl);
+  }
+}
+
+async function preloadCrispPieces() {
+  await Promise.all(PIECE_CODES.map(async (code) => {
+    try {
+      pieceUrlCache.set(code, await createHighResolutionPieceUrl(code));
+    } catch (error) {
+      console.error(`Could not prepare high-resolution ${code} piece; using its SVG source.`, error);
+    }
+  }));
+
+  for (const image of document.querySelectorAll('.piece-svg img, .promo-choice img')) {
+    const code = image.dataset.piece;
+    if (code && pieceUrlCache.has(code)) image.src = PIECE_IMAGE_URL(code);
+  }
+}
 
 function createPieceImage(pieceCode) {
   const image = document.createElement('img');
-  image.src = PIECE_SVG_URL(pieceCode);
+  image.src = PIECE_IMAGE_URL(pieceCode);
+  image.dataset.piece = pieceCode;
   image.alt = `${pieceCode[0] === 'w' ? 'White' : 'Black'} ${pieceCode[1]}`;
   image.draggable = false;
   return image;
@@ -370,7 +418,7 @@ function renderBoard() {
     if (piece) {
       const code = piece.color + piece.type;
       if (pieceImage.dataset.piece !== code) {
-        pieceImage.src = PIECE_SVG_URL(code);
+        pieceImage.src = PIECE_IMAGE_URL(code);
         pieceImage.alt = `${piece.color === 'w' ? 'White' : 'Black'} ${piece.type}`;
         pieceImage.dataset.piece = code;
       }
@@ -603,6 +651,42 @@ function commitMove(moveObj) {
   return true;
 }
 
+function computeBotDelayMs(game, presetKey) {
+  if (presetKey === 'boss') return 0;
+
+  const legalCount = game.moves().length;
+  if (legalCount <= 1) return Math.round(180 + Math.random() * 140);
+
+  const ply = state.history.length;
+  let minMs = 350;
+  let maxMs = 950;
+
+  if (ply < 8) {
+    minMs = 240;
+    maxMs = 620;
+  } else if (game.inCheck() || legalCount >= 32) {
+    minMs = 600;
+    maxMs = 1550;
+  } else if (legalCount <= 12) {
+    minMs = 320;
+    maxMs = 820;
+  }
+
+  if (ply >= 8 && (presetKey === 'elo2000' || presetKey === 'elo2200')) {
+    minMs += 200;
+    maxMs += 450;
+  }
+
+  let target = minMs + Math.random() * (maxMs - minMs);
+  if (state.clocks.enabled) {
+    const botMs = game.turn() === 'w' ? state.clocks.wMs : state.clocks.bMs;
+    const budgetCap = Math.max(120, botMs * 0.08 + state.clocks.incMs * 0.45);
+    target = Math.min(target, budgetCap);
+  }
+
+  return Math.round(target);
+}
+
 async function triggerBotMove() {
   if (state.botThinking || state.gameEnded || state.game.isGameOver() || state.mode !== 'play') return;
   if (state.game.turn() === state.humanSide) return;
@@ -614,18 +698,23 @@ async function triggerBotMove() {
 
   try {
     await Promise.allSettled([client.readyPromise, state.liveAnalysisResetPromise]);
-    if (generation !== state.gameGeneration) {
-      state.botThinking = false;
-      return;
-    }
+    if (
+      generation !== state.gameGeneration
+      || state.mode !== 'play'
+      || state.gameEnded
+      || state.game.isGameOver()
+    ) return;
 
     const fen = state.game.fen();
     const histUci = getHistoryUciUpTo(state.history.length);
+    const preset = el('difficultySelect').value;
+    const targetDelayMs = computeBotDelayMs(state.game, preset);
+    const startedAt = performance.now();
 
     let bestMoveUci = null;
     if (state.wasmReady) {
-      const preset = el('difficultySelect').value;
       const res = await client.playBot(fen, histUci, preset);
+      if (generation !== state.gameGeneration) return;
       bestMoveUci = res.bestMove;
       const evalObj = res.eval || res;
       if (evalObj && evalObj.scoreValue !== undefined) {
@@ -640,6 +729,11 @@ async function triggerBotMove() {
       const caps = all.filter((m) => m.captured);
       const pick = caps.length && Math.random() < 0.7 ? caps[0] : all[Math.floor(Math.random() * all.length)];
       bestMoveUci = pick.from + pick.to + (pick.promotion || '');
+    }
+
+    const remainingDelay = Math.max(0, targetDelayMs - (performance.now() - startedAt));
+    if (remainingDelay > 0) {
+      await new Promise((resolve) => setTimeout(resolve, remainingDelay));
     }
 
     if (
@@ -1010,23 +1104,23 @@ function runLiveAnalysis() {
     const readyPromise = state.liveAnalysisResetPromise || client.readyPromise;
     el('engineStats').textContent = state.liveAnalysisResetPromise ? 'Restarting...' : 'Starting...';
     readyPromise.then(() => {
-        if (
-          state.wasmReady
-          && state.mode === 'review'
-          && el('liveAnalysisToggle').checked
-          && state.viewPly === targetPly
-        ) runLiveAnalysis();
-      }).catch((error) => {
-        if (
-          state.mode === 'review'
-          && el('liveAnalysisToggle').checked
-          && state.viewPly === targetPly
-        ) {
-          console.error('WASM engine is unavailable for live analysis:', error);
-          el('engineStats').textContent = 'Engine unavailable';
-          el('livePvLine').textContent = 'The WASM engine is not ready.';
-        }
-      });
+      if (
+        state.wasmReady
+        && state.mode === 'review'
+        && el('liveAnalysisToggle').checked
+        && state.viewPly === targetPly
+      ) runLiveAnalysis();
+    }).catch((error) => {
+      if (
+        state.mode === 'review'
+        && el('liveAnalysisToggle').checked
+        && state.viewPly === targetPly
+      ) {
+        console.error('WASM engine is unavailable for live analysis:', error);
+        el('engineStats').textContent = 'Engine unavailable';
+        el('livePvLine').textContent = 'The WASM engine is not ready.';
+      }
+    });
     return;
   }
 
@@ -1159,6 +1253,12 @@ async function startFullGameReview() {
   const isStart = state.initialFen === START_FEN;
   const uci = state.history.map((move) => move.from + move.to + (move.promotion || ''));
   const positions = state.history.map((move, i) => {
+    const inCheck = g.isCheck();
+    const forced = g.moves().length <= 1;
+    const freeCapture = move.captured
+      && move.captured !== 'p'
+      && g.attackers(move.to, move.color).length
+      > g.attackers(move.to, move.color === 'w' ? 'b' : 'w').length;
     g.move(move.san);
     const checkmateAfter = g.isCheckmate();
     return {
@@ -1168,6 +1268,10 @@ async function startFullGameReview() {
       afterHistoryMoves: isStart ? uci.slice(0, i + 1) : [],
       playedMove: uci[i],
       turn: move.color,
+      inCheck,
+      forced,
+      isPromotion: Boolean(move.promotion),
+      freeCapture,
       checkmateAfter,
       drawAfter: !checkmateAfter && g.isDraw(),
     };
@@ -1361,7 +1465,7 @@ function bindEvents() {
 
   el('startReviewBtn').onclick = startFullGameReview;
   el('cancelReviewBtn').onclick = () => {
-    client.hardReset().then(() => { state.wasmReady = true; }).catch(() => {});
+    client.hardReset().then(() => { state.wasmReady = true; }).catch(() => { });
   };
 
   el('copyFenBtn').onclick = () => {
@@ -1421,3 +1525,4 @@ function bindEvents() {
 setupBoardPointer();
 bindEvents();
 renderBoard();
+void preloadCrispPieces();
