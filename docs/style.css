@@ -42,6 +42,12 @@ html, body {
   -webkit-tap-highlight-color: transparent;
 }
 
+body {
+  min-height: 100vh;
+  min-height: 100svh;
+  overflow-x: hidden;
+}
+
 button, select, textarea { font: inherit; }
 button:focus-visible, select:focus-visible, textarea:focus-visible {
   outline: 2px solid var(--accent);
@@ -897,55 +903,128 @@ textarea {
 }
 
 @media (max-width: 900px) {
-  .app-shell { padding: 8px 10px 20px; }
+  .app-shell { max-width: 680px; padding: 8px 10px 20px; }
   .workspace { grid-template-columns: minmax(0, 1fr); gap: 12px; }
-  .eval-bar { width: 16px; flex-basis: 16px; }
-  .move-list { height: clamp(130px, 24vh, 180px); }
+  .board-column { width: 100%; }
+  .board-wrap { max-width: 600px; }
+  .eval-bar { width: 18px; flex-basis: 18px; }
+  .move-list { height: clamp(140px, 24vh, 180px); }
+  .sidebar { width: 100%; }
 }
 
 @media (max-width: 560px) {
   .app-shell {
     padding: max(6px, env(safe-area-inset-top)) 8px calc(14px + env(safe-area-inset-bottom));
   }
-  .topbar { gap: 8px; margin-bottom: 10px; }
+  .topbar {
+    gap: 8px;
+    margin-bottom: 10px;
+    padding-bottom: 9px;
+  }
   .brand { gap: 8px; }
   .brand-logo { width: 32px; height: 32px; font-size: 20px; }
   .brand-title { font-size: 15px; }
-  .brand-sub { font-size: 11px; }
-  .topbar-actions { width: 100%; justify-content: space-between; gap: 6px; }
-  .status-pill { padding: 5px 8px; font-size: 11px; }
-  .ctrl-select.compact { max-width: 46%; }
-  .board-stage { gap: 6px; }
-  .eval-bar { width: 20px; flex-basis: 20px; }
+  .brand-sub { display: none; }
+  .topbar-actions {
+    width: 100%;
+    display: grid;
+    grid-template-columns: minmax(92px, 1fr) minmax(96px, 112px) 40px 40px;
+    gap: 6px;
+  }
+  .status-pill {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: center;
+    padding: 7px 6px;
+    font-size: 10px;
+  }
+  .icon-btn {
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border-radius: 7px;
+  }
+  .ctrl-select.compact {
+    width: 112px;
+    max-width: 100%;
+    height: 40px;
+    padding: 7px 8px;
+  }
+  .board-stage { gap: 5px; }
+  .eval-bar { width: 14px; flex-basis: 14px; border-radius: 4px; }
+  .board-wrap { border-radius: 5px; box-shadow: 0 8px 18px rgba(0, 0, 0, 0.38); }
   .eval-score { font-size: 10px; padding: 3px 5px; }
-  .player-bar { min-height: 38px; padding: 5px 8px; }
+  .player-bar { min-height: 42px; padding: 6px 8px; }
+  .player-name { font-size: 13px; }
+  .player-tag { font-size: 10px; }
   .sidebar { gap: 9px; }
-  .panel-section, .moves-card { padding: 10px; }
-  .control-grid { gap: 8px; }
+  .mode-tabs { min-height: 50px; border-radius: 9px; }
+  .tab-btn { min-height: 42px; font-size: 12px; }
+  .panel-section, .moves-card {
+    padding: 10px;
+    border-radius: 9px;
+  }
+  .control-grid { gap: 8px; margin-bottom: 10px; }
   .field { font-size: 11px; }
-  .field .ctrl-select { font-size: 12px; padding: 6px 7px; }
+  .field .ctrl-select {
+    height: 42px;
+    font-size: 12px;
+    padding: 7px;
+  }
   .btn-row { gap: 6px; }
-  .btn { height: 38px; padding: 0 6px; font-size: 12px; }
+  .btn { height: 44px; padding: 0 6px; font-size: 12px; border-radius: 8px; }
+  .switch-label { font-size: 12px; }
+  .engine-stats { font-size: 10px; }
+  .pv-box { min-height: 36px; padding: 9px; }
+  .toggle-row { min-height: 36px; }
+  .accuracy-box { gap: 6px; }
+  .acc-card { padding: 8px; }
+  .eval-chart { height: 68px; }
+  .moves-header { min-height: 30px; }
+  .mini-btn { min-width: 38px; min-height: 30px; }
   .move-list {
     padding: 4px;
     font-size: 12px;
+    height: clamp(140px, 22vh, 180px);
   }
   .move-row { grid-template-columns: 24px minmax(0, 1fr) minmax(0, 1fr); gap: 2px; }
   .move-cell { padding: 0 4px; gap: 3px; font-size: 11px; }
   .tag-badge { font-size: 9px; }
+  .nav-bar { gap: 5px; }
+  .nav-btn { height: 44px; border-radius: 7px; }
   .coord-rank, .coord-file { font-size: clamp(8px, 2.4vw, 10px); }
   .promo-choice { width: clamp(40px, 14vw, 56px); height: clamp(40px, 14vw, 56px); }
+  .promo-card { max-width: calc(100vw - 32px); }
+  .modal { align-items: end; padding: 8px; }
+  .modal-card {
+    max-width: none;
+    border-radius: 14px 14px 8px 8px;
+    padding: 12px;
+    padding-bottom: calc(12px + env(safe-area-inset-bottom));
+  }
+  .modal-card textarea { min-height: 150px; max-height: 42vh; }
+  .toast {
+    bottom: calc(12px + env(safe-area-inset-bottom));
+    max-width: calc(100vw - 24px);
+    text-align: center;
+  }
 }
 
 @media (max-width: 360px) {
   .app-shell { padding-left: 6px; padding-right: 6px; }
   .brand-title { font-size: 14px; }
   .badge-elo { font-size: 10px; }
-  .topbar-actions { gap: 4px; }
-  .status-pill { font-size: 10px; padding: 5px 6px; }
-  .ctrl-select.compact { max-width: 44%; padding-left: 5px; padding-right: 5px; }
-  .board-stage { gap: 5px; }
-  .eval-bar { width: 20px; flex-basis: 20px; }
+  .topbar-actions {
+    grid-template-columns: minmax(74px, 1fr) 96px 38px 38px;
+    gap: 4px;
+  }
+  .status-pill { font-size: 9px; padding: 6px 4px; }
+  .icon-btn { width: 38px; height: 38px; }
+  .ctrl-select.compact { width: 96px; height: 38px; }
+  .board-stage { gap: 4px; }
+  .eval-bar { width: 12px; flex-basis: 12px; }
   .eval-score { font-size: 9px; padding: 3px 4px; }
   .mode-tabs { gap: 2px; padding: 3px; }
   .tab-btn { padding: 7px 4px; font-size: 11px; }
