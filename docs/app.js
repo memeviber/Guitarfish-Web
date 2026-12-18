@@ -23,6 +23,11 @@ import { GuitarfishClient } from './guitarfish-client.js';
 const PIECE_CODES = ['wp', 'wn', 'wb', 'wr', 'wq', 'wk', 'bp', 'bn', 'bb', 'br', 'bq', 'bk'];
 const PIECE_RASTER_SIZE = 256;
 const pieceUrlCache = new Map();
+const LICHESS_SOUND_URLS = {
+  move: 'https://lichess1.org/assets/sound/standard/Move.ogg',
+  capture: 'https://lichess1.org/assets/sound/standard/Capture.ogg',
+  defeat: 'https://lichess1.org/assets/sound/standard/Defeat.ogg',
+};
 const rawPieceUrl = (pieceCode) =>
   `https://lichess1.org/assets/piece/cburnett/${pieceCode[0]}${pieceCode[1].toUpperCase()}.svg`;
 const PIECE_IMAGE_URL = (pieceCode) => pieceUrlCache.get(pieceCode) || rawPieceUrl(pieceCode);
@@ -111,7 +116,8 @@ const state = {
   liveArrow: null, // { from, to }
   boardMarks: { squares: [], arrows: [] },
   reviewResults: [], // indexed by ply (0..history.length-1)
-  audioCtx: null,
+  moveSounds: null,
+  moveSoundsUnlocked: false,
   activeReviewId: null,
   liveAnalysisGeneration: 0,
   liveAnalysisTask: null,
@@ -162,40 +168,38 @@ function showToast(msg) {
 
 function playSound(kind) {
   if (!state.soundOn) return;
+
+  if (!state.moveSounds) {
+    state.moveSounds = {
+      move: new Audio(LICHESS_SOUND_URLS.move),
+      capture: new Audio(LICHESS_SOUND_URLS.capture),
+      defeat: new Audio(LICHESS_SOUND_URLS.defeat),
+    };
+  }
+
   try {
-    if (!state.audioCtx) state.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    const ctx = state.audioCtx;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    const now = ctx.currentTime;
-    if (kind === 'capture') {
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(220, now);
-      osc.frequency.exponentialRampToValueAtTime(90, now + 0.08);
-      gain.gain.setValueAtTime(0.18, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
-      osc.start(now);
-      osc.stop(now + 0.09);
-    } else if (kind === 'check') {
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(520, now);
-      osc.frequency.exponentialRampToValueAtTime(340, now + 0.14);
-      gain.gain.setValueAtTime(0.15, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
-      osc.start(now);
-      osc.stop(now + 0.15);
-    } else {
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(175, now);
-      osc.frequency.exponentialRampToValueAtTime(110, now + 0.06);
-      gain.gain.setValueAtTime(0.14, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
-      osc.start(now);
-      osc.stop(now + 0.07);
-    }
-  } catch { /* Ignore audio initialization failures until user interaction. */ }
+    const source = state.moveSounds[kind] || state.moveSounds.move;
+    const audio = source.cloneNode();
+    audio.volume = 0.82;
+    audio.play().catch(() => {});
+  } catch (error) {
+    console.warn('Could not play the Lichess chess sound:', error);
+  }
+}
+
+function unlockMoveSounds() {
+  if (!state.soundOn || state.moveSoundsUnlocked) return;
+  if (!state.moveSounds) {
+    state.moveSounds = {
+      move: new Audio(LICHESS_SOUND_URLS.move),
+      capture: new Audio(LICHESS_SOUND_URLS.capture),
+      defeat: new Audio(LICHESS_SOUND_URLS.defeat),
+    };
+  }
+  state.moveSoundsUnlocked = true;
+  const probe = state.moveSounds.move.cloneNode();
+  probe.volume = 0;
+  probe.play().catch(() => { state.moveSoundsUnlocked = false; });
 }
 
 function getBoardAtPly(ply) {
@@ -670,6 +674,7 @@ function startClockTicker() {
       state.gameEnded = true;
       state.gameGeneration++;
       state.botThinking = false;
+      playSound('defeat');
       updateGameActions();
       setStatus(winner, 'ready');
       showToast(winner);
@@ -682,6 +687,7 @@ function checkGameStatus() {
   if (!state.game.isGameOver()) return false;
   clearInterval(state.clocks.timer);
   state.gameEnded = true;
+  playSound('defeat');
   let msg = 'Draw';
   if (state.game.isCheckmate()) {
     const winner = state.game.turn() === 'w' ? 'b' : 'w';
@@ -726,8 +732,7 @@ function commitMove(moveObj) {
   state.liveArrow = null;
   clearBoardMarks();
 
-  if (state.game.inCheck()) playSound('check');
-  else if (moved.captured) playSound('capture');
+  if (moved.captured) playSound('capture');
   else playSound('move');
 
   renderBoard();
@@ -740,35 +745,41 @@ function commitMove(moveObj) {
 }
 
 function computeBotDelayMs(game, presetKey) {
-  if (presetKey === 'boss') return 0;
-
   const legalCount = game.moves().length;
-  if (legalCount <= 1) return Math.round(180 + Math.random() * 140);
+  if (legalCount <= 1) {
+    const terminalDelay = presetKey === 'boss'
+      ? 900 + Math.random() * 700
+      : 650 + Math.random() * 500;
+    return Math.round(terminalDelay);
+  }
 
   const ply = state.history.length;
-  let minMs = 350;
-  let maxMs = 950;
+  let minMs = 700;
+  let maxMs = 1450;
 
   if (ply < 8) {
-    minMs = 240;
-    maxMs = 620;
+    minMs = 650;
+    maxMs = 1150;
   } else if (game.inCheck() || legalCount >= 32) {
-    minMs = 600;
-    maxMs = 1550;
+    minMs = 900;
+    maxMs = 1900;
   } else if (legalCount <= 12) {
-    minMs = 320;
-    maxMs = 820;
+    minMs = 700;
+    maxMs = 1500;
   }
 
   if (ply >= 8 && (presetKey === 'elo2000' || presetKey === 'elo2200')) {
-    minMs += 200;
-    maxMs += 450;
+    minMs += 300;
+    maxMs += 650;
+  } else if (presetKey === 'boss') {
+    minMs += 500;
+    maxMs += 900;
   }
 
   let target = minMs + Math.random() * (maxMs - minMs);
   if (state.clocks.enabled) {
     const botMs = game.turn() === 'w' ? state.clocks.wMs : state.clocks.bMs;
-    const budgetCap = Math.max(120, botMs * 0.08 + state.clocks.incMs * 0.45);
+    const budgetCap = Math.max(450, botMs * 0.08 + state.clocks.incMs * 0.45);
     target = Math.min(target, budgetCap);
   }
 
@@ -914,6 +925,7 @@ function setupBoardPointer() {
   board.addEventListener('contextmenu', (e) => e.preventDefault());
 
   board.addEventListener('pointerdown', (e) => {
+    unlockMoveSounds();
     if (e.button === 2) {
       e.preventDefault();
       markStart = getSqAt(e.clientX, e.clientY);
@@ -1520,6 +1532,7 @@ function bindEvents() {
     state.soundOn = !state.soundOn;
     e.target.classList.toggle('active', state.soundOn);
     e.target.textContent = state.soundOn ? '🔊' : '🔇';
+    if (state.soundOn) unlockMoveSounds();
   };
 
   el('undoBtn').onclick = () => {
@@ -1542,6 +1555,7 @@ function bindEvents() {
     state.gameGeneration++;
     state.botThinking = false;
     state.gameEnded = true;
+    playSound('defeat');
     const msg = state.humanSide === 'w' ? 'You resigned — Black wins' : 'You resigned — White wins';
     updateGameActions();
     setStatus(msg, 'ready');
