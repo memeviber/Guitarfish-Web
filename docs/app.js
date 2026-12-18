@@ -124,7 +124,7 @@ const state = {
 
 const boardSquares = new Map();
 let boardOrientation = null;
-const client = new GuitarfishClient('./guitarfish-worker.js', 32);
+const client = new GuitarfishClient('./guitarfish-worker.bundle.js', 32);
 
 client.readyPromise
   .then(() => {
