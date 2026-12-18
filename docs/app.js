@@ -877,7 +877,8 @@ function setupBoardPointer() {
         sqEl.classList.add('dim');
         ghost = document.createElement('div');
         ghost.className = 'drag-ghost';
-        const sqSize = board.getBoundingClientRect().width / 8;
+        const sqRect = sqEl.closest('.sq')?.getBoundingClientRect();
+        const sqSize = sqRect?.width || board.getBoundingClientRect().width / 8;
         ghost.style.width = `${sqSize}px`;
         ghost.style.height = `${sqSize}px`;
         ghost.innerHTML = sqEl.innerHTML;

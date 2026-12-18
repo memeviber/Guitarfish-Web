@@ -5,11 +5,7 @@ const __wbg_embedded_wasm_base64 = "AGFzbQEAAAABlQRGYAAAYAABf2AAAW9gAX8AYAF/AX9g
 
 function __wbg_embedded_wasm_bytes() {
     const binary = atob(__wbg_embedded_wasm_base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-        bytes[i] = binary.charCodeAt(i);
-    }
-    return bytes;
+    return Uint8Array.from(binary, (character) => character.charCodeAt(0));
 }
 
 /* @ts-self-types="./pkg/guitarfish_wasm.d.ts" */
