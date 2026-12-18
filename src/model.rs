@@ -1,9 +1,7 @@
 //! V9 NNUE loading and evaluation.
 use crate::simd::{dot4_u8_i8, dot_u8_i8, fc1_v9_screlu, init_i16, v9_activate_i16};
-use std::fs;
-use std::path::Path;
 
-const EMBEDDED_V9_NET: &[u8] = include_bytes!("..\\models\\guitarfish_v9.gfnet");
+const EMBEDDED_V9_NET: &[u8] = include_bytes!("../models/guitarfish_v9_mini.gfnet");
 
 #[repr(align(32))]
 struct AlignedAct([u8; 2048]);
@@ -83,28 +81,8 @@ impl Model {
         transposed
     }
 
-    pub fn load(path: &Path) -> Result<Self, String> {
-        if let Some(value) = path.to_str() {
-            let trimmed = value.trim();
-            if trimmed.is_empty()
-                || trimmed.eq_ignore_ascii_case("default")
-                || trimmed.eq_ignore_ascii_case("embedded")
-                || trimmed == "<empty>"
-            {
-                return Self::from_bytes(EMBEDDED_V9_NET);
-            }
-            let clean = Path::new(trimmed);
-            if !clean.is_file() {
-                return Err(format!("EvalFile not found: {}", clean.display()));
-            }
-            let data = fs::read(clean).map_err(|error| format!("{}: {error}", clean.display()))?;
-            return Self::from_bytes(&data);
-        }
-        if !path.is_file() {
-            return Err(format!("EvalFile not found: {}", path.display()));
-        }
-        let data = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        Self::from_bytes(&data)
+    pub fn embedded() -> Result<Self, String> {
+        Self::from_bytes(EMBEDDED_V9_NET)
     }
 
     pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
@@ -237,6 +215,13 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_mini_v9_loads() {
+        match Model::embedded().expect("embedded V9 mini model should load") {
+            Model::V9 { ft_bias, .. } => assert_eq!(ft_bias.len(), 128),
+        }
+    }
 
     #[test]
     fn rejects_non_v9_gfnet_kinds() {

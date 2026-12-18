@@ -101,11 +101,26 @@ mod avx {
         if i + 16 <= n {
             let x = _mm_loadu_si128(ap.add(i).cast());
             let one = _mm_set1_epi16(1);
-            let q0 = _mm_madd_epi16(_mm_maddubs_epi16(x, _mm_loadu_si128(p[0].add(i).cast())), one);
-            let q1 = _mm_madd_epi16(_mm_maddubs_epi16(x, _mm_loadu_si128(p[1].add(i).cast())), one);
-            let q2 = _mm_madd_epi16(_mm_maddubs_epi16(x, _mm_loadu_si128(p[2].add(i).cast())), one);
-            let q3 = _mm_madd_epi16(_mm_maddubs_epi16(x, _mm_loadu_si128(p[3].add(i).cast())), one);
-            r = _mm_add_epi32(r, _mm_hadd_epi32(_mm_hadd_epi32(q0, q1), _mm_hadd_epi32(q2, q3)));
+            let q0 = _mm_madd_epi16(
+                _mm_maddubs_epi16(x, _mm_loadu_si128(p[0].add(i).cast())),
+                one,
+            );
+            let q1 = _mm_madd_epi16(
+                _mm_maddubs_epi16(x, _mm_loadu_si128(p[1].add(i).cast())),
+                one,
+            );
+            let q2 = _mm_madd_epi16(
+                _mm_maddubs_epi16(x, _mm_loadu_si128(p[2].add(i).cast())),
+                one,
+            );
+            let q3 = _mm_madd_epi16(
+                _mm_maddubs_epi16(x, _mm_loadu_si128(p[3].add(i).cast())),
+                one,
+            );
+            r = _mm_add_epi32(
+                r,
+                _mm_hadd_epi32(_mm_hadd_epi32(q0, q1), _mm_hadd_epi32(q2, q3)),
+            );
             i += 16;
         }
         let mut out = [0i32; 4];
@@ -233,6 +248,135 @@ mod avx {
     }
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm {
+    use core::arch::wasm32::*;
+
+    #[inline]
+    pub fn dot_u8_i8(a: &[u8], b: &[i8]) -> i32 {
+        let n = a.len().min(b.len());
+        let mut sum = 0i32;
+        let mut i = 0;
+        unsafe {
+            while i + 16 <= n {
+                let activations = v128_load(a.as_ptr().add(i).cast());
+                let weights = v128_load(b.as_ptr().add(i).cast());
+                let products_low = i16x8_mul(
+                    u16x8_extend_low_u8x16(activations),
+                    i16x8_extend_low_i8x16(weights),
+                );
+                let products_high = i16x8_mul(
+                    u16x8_extend_high_u8x16(activations),
+                    i16x8_extend_high_i8x16(weights),
+                );
+                let mut products = [0i16; 16];
+                v128_store(products.as_mut_ptr().cast(), products_low);
+                v128_store(products.as_mut_ptr().add(8).cast(), products_high);
+                sum += products
+                    .iter()
+                    .map(|&product| i32::from(product))
+                    .sum::<i32>();
+                i += 16;
+            }
+        }
+        for (&activation, &weight) in a[i..n].iter().zip(&b[i..n]) {
+            sum += i32::from(activation) * i32::from(weight);
+        }
+        sum
+    }
+
+    #[inline]
+    pub fn dot4_u8_i8(a: &[u8], w0: &[i8], w1: &[i8], w2: &[i8], w3: &[i8]) -> [i32; 4] {
+        let n = a
+            .len()
+            .min(w0.len())
+            .min(w1.len())
+            .min(w2.len())
+            .min(w3.len());
+        [
+            dot_u8_i8(&a[..n], &w0[..n]),
+            dot_u8_i8(&a[..n], &w1[..n]),
+            dot_u8_i8(&a[..n], &w2[..n]),
+            dot_u8_i8(&a[..n], &w3[..n]),
+        ]
+    }
+
+    #[inline]
+    pub fn fc1_v9_screlu(act: &[u8], h1_t: &[i8], bias: &[i32], out: &mut [u8]) {
+        let mut sums: [i32; 32] = bias[..32].try_into().unwrap();
+        for (chunk, values) in act.chunks_exact(4).enumerate() {
+            if values.iter().all(|&value| value == 0) {
+                continue;
+            }
+            let repeated_activations =
+                i32::from_le_bytes([values[0], values[1], values[2], values[3]]);
+            for output in (0..32).step_by(4) {
+                let weights =
+                    unsafe { v128_load(h1_t.as_ptr().add(chunk * 128 + output * 4).cast()) };
+                let activations = i32x4_splat(repeated_activations);
+                let activations_low = u16x8_extend_low_u8x16(activations);
+                let activations_high = u16x8_extend_high_u8x16(activations);
+                let weights_low = i16x8_extend_low_i8x16(weights);
+                let weights_high = i16x8_extend_high_i8x16(weights);
+                let products_low = i16x8_mul(activations_low, weights_low);
+                let products_high = i16x8_mul(activations_high, weights_high);
+                let mut products = [0i16; 16];
+                unsafe {
+                    v128_store(products.as_mut_ptr().cast(), products_low);
+                    v128_store(products.as_mut_ptr().add(8).cast(), products_high);
+                }
+                for lane in 0..4 {
+                    let start = lane * 4;
+                    sums[output + lane] += products[start..start + 4]
+                        .iter()
+                        .map(|&product| i32::from(product))
+                        .sum::<i32>();
+                }
+            }
+        }
+        for (value, sum) in out.iter_mut().zip(sums) {
+            let clipped = (sum >> 6).clamp(0, 127) as u32;
+            *value = ((clipped * clipped) / 127) as u8;
+        }
+    }
+
+    #[inline]
+    pub fn v9_activate_i16(src: &[i16], dst: &mut [u8]) {
+        let n = src.len().min(dst.len());
+        let mut i = 0;
+        unsafe {
+            while i + 8 <= n {
+                let values = v128_load(src.as_ptr().add(i).cast());
+                let clipped = i16x8_min(i16x8_max(values, i16x8_splat(0)), i16x8_splat(255));
+                let squared = i16x8_mul(clipped, clipped);
+                let activated = u16x8_shr(squared, 9);
+                let mut lanes = [0u16; 8];
+                v128_store(lanes.as_mut_ptr().cast(), activated);
+                for (destination, value) in dst[i..i + 8].iter_mut().zip(lanes) {
+                    *destination = value as u8;
+                }
+                i += 8;
+            }
+        }
+        for (destination, &value) in dst[i..n].iter_mut().zip(&src[i..n]) {
+            *destination = super::act9(value);
+        }
+    }
+}
+
+macro_rules! wasm128 {
+    ($fast:expr, $slow:expr) => {{
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            return $fast;
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            $slow
+        }
+    }};
+}
+
 // ---------------------------------------------------------------- dot products
 
 /// Input activations are clipped to 0..127, so the i16 pair sums cannot
@@ -243,10 +387,13 @@ pub fn dot_u8_i8(a: &[u8], b: &[i8]) -> i32 {
     debug_assert!(a.iter().all(|&v| v <= 127));
     avx2!(
         avx::dot_u8_i8(a, b),
-        a.iter()
-            .zip(b)
-            .map(|(&x, &y)| x as i32 * y as i32)
-            .sum::<i32>()
+        wasm128!(
+            wasm::dot_u8_i8(a, b),
+            a.iter()
+                .zip(b)
+                .map(|(&x, &y)| x as i32 * y as i32)
+                .sum::<i32>()
+        )
     )
 }
 
@@ -258,17 +405,21 @@ pub fn dot4_u8_i8(a: &[u8], w0: &[i8], w1: &[i8], w2: &[i8], w3: &[i8]) -> [i32;
     debug_assert!(a.iter().all(|&v| v <= 127));
     avx2!(
         avx::dot4_u8_i8(a, [w0, w1, w2, w3]),
-        [
-            dot_u8_i8(a, w0),
-            dot_u8_i8(a, w1),
-            dot_u8_i8(a, w2),
-            dot_u8_i8(a, w3)
-        ]
+        wasm128!(
+            wasm::dot4_u8_i8(a, w0, w1, w2, w3),
+            [
+                dot_u8_i8(a, w0),
+                dot_u8_i8(a, w1),
+                dot_u8_i8(a, w2),
+                dot_u8_i8(a, w3)
+            ]
+        )
     )
 }
 
 // ------------------------------------------------------------------- FC1 + SCReLU
 
+#[allow(dead_code)]
 fn fc1_v9_screlu_scalar(act: &[u8], h1_t: &[i8], bias: &[i32], out: &mut [u8]) {
     let mut sums: [i32; 32] = bias[..32].try_into().unwrap();
     for (c, a) in act.chunks_exact(4).enumerate() {
@@ -304,7 +455,10 @@ pub fn fc1_v9_screlu(act: &[u8], h1_t: &[i8], bias: &[i32], out: &mut [u8]) {
         } else {
             fc1_v9_screlu_scalar(act, h1_t, bias, out)
         },
-        fc1_v9_screlu_scalar(act, h1_t, bias, out)
+        wasm128!(
+            wasm::fc1_v9_screlu(act, h1_t, bias, out),
+            fc1_v9_screlu_scalar(act, h1_t, bias, out)
+        )
     )
 }
 
@@ -320,9 +474,11 @@ fn act9(s: i16) -> u8 {
 pub fn v9_activate_i16(src: &[i16], dst: &mut [u8]) {
     debug_assert_eq!(src.len(), dst.len());
     avx2!(avx::i16_to_u8(src, dst, |v| avx::v9_act(v), act9), {
-        for (d, &s) in dst.iter_mut().zip(src) {
-            *d = act9(s);
-        }
+        wasm128!(wasm::v9_activate_i16(src, dst), {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = act9(s);
+            }
+        })
     })
 }
 

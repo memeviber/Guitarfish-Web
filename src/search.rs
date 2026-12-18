@@ -1,6 +1,5 @@
 //! Legal move generation is supplied by cozy-chess (MIT).
-//! Independent Rust PVS search with Lockless Atomic TT, Prefetch, Lazy SMP,
-//! Correction History, Threat-Aware History, Double/Negative Extensions, and bmFrac Timeman.
+//! Single-threaded Rust PVS search with a transposition table and correction history.
 use crate::eval_stack::{EvalStack, MAX_PLY};
 use crate::model::Model;
 use crate::see::{capture, see_ge, tactical, value};
@@ -9,10 +8,9 @@ use cozy_chess::{
     get_bishop_moves, get_king_moves, get_knight_moves, get_pawn_attacks, get_rook_moves, Board,
     Color, Move, Piece, Square,
 };
-use std::io::{self, Write};
+use std::cell::Cell;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 const INF: i32 = 32000;
 const MATE: i32 = 31000;
@@ -147,28 +145,25 @@ impl Entry {
 
 #[repr(align(16))]
 #[derive(Default)]
-struct AtomicSlot {
-    key_xor: AtomicU64,
-    data: AtomicU64,
+struct Slot {
+    key_xor: Cell<u64>,
+    data: Cell<u64>,
 }
-impl AtomicSlot {
+impl Slot {
     #[inline]
     fn load(&self) -> (u64, u64) {
-        (
-            self.key_xor.load(Ordering::Relaxed),
-            self.data.load(Ordering::Relaxed),
-        )
+        (self.key_xor.get(), self.data.get())
     }
     #[inline]
     fn store(&self, key_xor: u64, data: u64) {
-        self.data.store(data, Ordering::Relaxed);
-        self.key_xor.store(key_xor, Ordering::Relaxed);
+        self.data.set(data);
+        self.key_xor.set(key_xor);
     }
 }
 
 #[repr(align(64))]
 #[derive(Default)]
-struct Bucket([AtomicSlot; 4]);
+struct Bucket([Slot; 4]);
 
 pub struct Table {
     buckets: Vec<Bucket>,
@@ -185,8 +180,8 @@ impl Table {
     pub fn clear(&mut self) {
         for b in &mut self.buckets {
             for s in &mut b.0 {
-                *s.key_xor.get_mut() = 0;
-                *s.data.get_mut() = 0;
+                s.key_xor.set(0);
+                s.data.set(0);
             }
         }
         self.age = self.age.wrapping_add(1);
@@ -329,19 +324,6 @@ impl Table {
     fn next_search(&mut self) {
         self.age = self.age.wrapping_add(1);
     }
-    fn hashfull(&self) -> usize {
-        let n = self.buckets.len().min(1000);
-        let filled = self.buckets[..n]
-            .iter()
-            .flat_map(|b| b.0.iter())
-            .filter(|s| {
-                let (kx, d) = s.load();
-                let e = Entry::unpack(kx, d);
-                e.flag != 0 && e.age == self.age
-            })
-            .count();
-        filled * 1000 / (n * 4)
-    }
 }
 
 pub struct History {
@@ -374,31 +356,41 @@ impl History {
 }
 
 pub struct SearchState {
-    histories: Vec<History>,
+    history: History,
     last_score: [Option<i32>; 2],
 }
 impl SearchState {
-    pub fn new(threads: usize) -> Self {
-        let n = threads.clamp(1, 256);
-        let histories = (0..n).map(|_| History::new()).collect();
+    pub fn new() -> Self {
         Self {
-            histories,
+            history: History::new(),
             last_score: [None; 2],
         }
     }
-    pub fn resize(&mut self, threads: usize) {
-        let n = threads.clamp(1, 256);
-        if self.histories.len() < n {
-            self.histories.resize_with(n, History::new);
-        } else {
-            self.histories.truncate(n);
-        }
-    }
     pub fn clear(&mut self) {
-        for h in &mut self.histories {
-            h.clear();
-        }
+        self.history.clear();
         self.last_score = [None; 2];
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResult {
+    pub best_move: String,
+    pub score_type: String,
+    pub score_value: i32,
+    pub depth: u8,
+    pub seldepth: usize,
+    pub nodes: u64,
+    pub nps: u64,
+    pub pv: String,
+}
+
+fn result_score(score: i32) -> (String, i32) {
+    if score.abs() >= MATE_THRESHOLD {
+        let mate = (MATE - score.abs() + 1) / 2;
+        ("mate".to_string(), if score >= 0 { mate } else { -mate })
+    } else {
+        ("cp".to_string(), score)
     }
 }
 
@@ -412,8 +404,6 @@ pub struct Limits {
     pub infinite: bool,
     pub selective: bool,
     pub chess960: bool,
-    pub threads: usize,
-    pub silent: bool,
     pub root_moves: Option<Vec<Move>>,
 }
 impl Default for Limits {
@@ -427,8 +417,6 @@ impl Default for Limits {
             infinite: false,
             selective: true,
             chess960: false,
-            threads: 1,
-            silent: false,
             root_moves: None,
         }
     }
@@ -955,8 +943,6 @@ struct Worker<'a> {
     model: &'a Model,
     tt: &'a Table,
     history: &'a mut History,
-    stop: &'a AtomicBool,
-    local_stop: &'a AtomicBool,
     deadline: Option<Instant>,
     stack: EvalStack,
     frames: [Node; MAX_PLY],
@@ -967,11 +953,6 @@ struct Worker<'a> {
     max_nodes: Option<u64>,
     seldepth: usize,
     selective: bool,
-    chess960: bool,
-    report_currmove: bool,
-    search_start: Instant,
-    current_depth: i32,
-    tid: usize,
     root_moves: Option<Vec<Move>>,
     root_node_counts: [(Move, u64); MAX_MOVES],
     root_node_len: usize,
@@ -981,17 +962,13 @@ struct Worker<'a> {
 }
 impl<'a> Worker<'a> {
     fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
-            || self.local_stop.load(Ordering::Relaxed)
-            || self.deadline.is_some_and(|t| Instant::now() >= t)
+        self.deadline.is_some_and(|t| Instant::now() >= t)
             || self.max_nodes.is_some_and(|n| self.nodes >= n)
     }
     #[inline]
     fn tick(&mut self, ply: usize) -> Result<(), ()> {
         self.pvlen[ply] = ply;
-        if self.stop.load(Ordering::Relaxed)
-            || self.local_stop.load(Ordering::Relaxed)
-            || self.max_nodes.is_some_and(|n| self.nodes >= n)
+        if self.max_nodes.is_some_and(|n| self.nodes >= n)
             || ((self.nodes & 1023) == 0 && self.deadline.is_some_and(|t| Instant::now() >= t))
         {
             return Err(());
@@ -1666,19 +1643,6 @@ impl<'a> Worker<'a> {
                     }
                 }
             }
-            if root
-                && self.tid == 0
-                && self.report_currmove
-                && self.search_start.elapsed().as_millis() >= 3000
-            {
-                println!(
-                    "info depth {} currmove {} currmovenumber {}",
-                    self.current_depth,
-                    format_move(b, m, self.chess960),
-                    searched + 1
-                );
-                let _ = io::stdout().flush();
-            }
             let extension = if singular_mv == Some(m) {
                 singular_ext
             } else {
@@ -1712,9 +1676,6 @@ impl<'a> Worker<'a> {
                     + ((!improving && ply > 0) as i32)
                     + (self.frames[ply].cut_node as i32)
                     - (tt_pv as i32);
-                if self.tid > 0 && ((depth + self.tid as i32 + searched as i32) & 7) == 0 {
-                    reduction += 1;
-                }
                 reduction -= (self.killers[ply].contains(&Some(m)) as i32) + hist.div_euclid(10240);
                 reduction = reduction.clamp(0, (d - 1).max(0));
             }
@@ -1859,18 +1820,8 @@ pub fn initialize() {
     let _ = reductions();
 }
 
-struct ThreadOutcome {
-    best: Move,
-    score: i32,
-    depth: u8,
-    seldepth: usize,
-    nodes: u64,
-    pv: String,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_worker(
-    tid: usize,
     model: &Model,
     tt: &Table,
     history: &mut History,
@@ -1878,22 +1829,18 @@ fn run_worker(
     reps: Vec<u64>,
     root_rep: usize,
     limits: &Limits,
-    stop: &AtomicBool,
-    local_stop: &AtomicBool,
     deadline: Option<Instant>,
-    total_nodes: &AtomicU64,
     fallback_best: Move,
     legal_count: usize,
     ply_in_game: usize,
     prev_game_score: Option<i32>,
     now: Instant,
-) -> ThreadOutcome {
+    on_info: &mut dyn FnMut(SearchResult),
+) -> SearchResult {
     let mut w = Worker {
         model,
         tt,
         history,
-        stop,
-        local_stop,
         deadline,
         stack: EvalStack::new(model),
         frames: [Node::default(); MAX_PLY],
@@ -1904,11 +1851,6 @@ fn run_worker(
         max_nodes: limits.nodes,
         seldepth: 0,
         selective: limits.selective,
-        chess960: limits.chess960,
-        report_currmove: !limits.silent,
-        search_start: now,
-        current_depth: 0,
-        tid,
         root_moves: limits.root_moves.clone(),
         root_node_counts: [(EMPTY, 0); MAX_MOVES],
         root_node_len: 0,
@@ -1937,14 +1879,11 @@ fn run_worker(
             .unwrap_or(if limits.infinite { 126 } else { 112 })
             .min(126)
     };
-    let start_d = if tid == 0 { 1 } else { 1 + (tid % 2) as u8 };
-
-    'depths: for d in start_d..=max_depth {
+    'depths: for d in 1..=max_depth {
         if w.stopped() {
             break;
         }
-        w.current_depth = d as i32;
-        if tid == 0 && d > 1 {
+        if d > 1 {
             let elapsed = now.elapsed().as_millis() as u64;
             if single_reply && elapsed >= 5 {
                 break;
@@ -1988,7 +1927,6 @@ fn run_worker(
         let mut beta = (previous + delta).min(INF);
         let mut search_depth = d as i32;
         let mut fail_high = 0i32;
-        let nodes_start = w.nodes;
         w.root_node_len = 0;
 
         let score = loop {
@@ -2033,88 +1971,39 @@ fn run_worker(
             }
         }
         best_pv = w.pv_text(b, limits.chess960);
-        let iter_nodes = w.nodes - nodes_start;
-        let all_nodes = if limits.threads <= 1 {
-            w.nodes
-        } else {
-            total_nodes.fetch_add(iter_nodes, Ordering::Relaxed) + iter_nodes
-        };
         let elapsed = now.elapsed().as_millis().max(1) as u64;
         iteration_ms = started.elapsed().as_millis().max(1) as u64;
-        if tid == 0 && !limits.silent {
-            let score_text = if score.abs() >= MATE_THRESHOLD {
-                let m = (MATE - score.abs() + 1) / 2;
-                format!("mate {}", if score >= 0 { m } else { -m })
-            } else {
-                format!("cp {score}")
-            };
-            println!(
-                "info depth {} seldepth {} score {} nodes {} nps {} hashfull {} tbhits 0 time {} pv {}",
-                d,
-                w.seldepth,
-                score_text,
-                all_nodes,
-                all_nodes.saturating_mul(1000) / elapsed,
-                tt.hashfull(),
-                elapsed,
-                best_pv
-            );
-            let _ = io::stdout().flush();
-        }
+        let (score_type, score_value) = result_score(score);
+        on_info(SearchResult {
+            best_move: format_move(b, best, limits.chess960),
+            score_type,
+            score_value,
+            depth: completed_depth,
+            seldepth: w.seldepth,
+            nodes: w.nodes,
+            nps: w.nodes.saturating_mul(1000) / elapsed,
+            pv: best_pv.clone(),
+        });
         if score.abs() >= MATE_THRESHOLD && MATE - score.abs() <= d as i32 {
             break;
         }
     }
-    if tid == 0 && limits.threads > 1 {
-        local_stop.store(true, Ordering::Relaxed);
+
+    let elapsed = now.elapsed().as_millis().max(1) as u64;
+    let (score_type, score_value) = result_score(previous);
+    if best_pv.is_empty() {
+        best_pv = format_move(b, best, limits.chess960);
     }
-    ThreadOutcome {
-        best,
-        score: previous,
+    SearchResult {
+        best_move: format_move(b, best, limits.chess960),
+        score_type,
+        score_value,
         depth: completed_depth,
         seldepth: w.seldepth,
         nodes: w.nodes,
+        nps: w.nodes.saturating_mul(1000) / elapsed,
         pv: best_pv,
     }
-}
-
-fn select_best_thread(outcomes: &[ThreadOutcome]) -> usize {
-    if outcomes.len() <= 1 {
-        return 0;
-    }
-    if let Some((idx, _)) = outcomes
-        .iter()
-        .enumerate()
-        .filter(|(_, o)| o.depth > 0 && o.score >= MATE_THRESHOLD)
-        .max_by_key(|(_, o)| (o.score, o.depth))
-    {
-        return idx;
-    }
-    let min_score = outcomes
-        .iter()
-        .filter(|o| o.depth > 0)
-        .map(|o| o.score)
-        .min()
-        .unwrap_or(0);
-    let mut best_mv = outcomes[0].best;
-    let mut best_vote = i64::MIN;
-    for o in outcomes.iter().filter(|o| o.depth > 0) {
-        let mut vote = 0i64;
-        for c in outcomes.iter().filter(|c| c.depth > 0 && c.best == o.best) {
-            vote += ((c.score - min_score + 10).max(1) as i64) * (c.depth as i64);
-        }
-        if vote > best_vote {
-            best_vote = vote;
-            best_mv = o.best;
-        }
-    }
-    outcomes
-        .iter()
-        .enumerate()
-        .filter(|(_, o)| o.depth > 0 && o.best == best_mv)
-        .max_by_key(|(idx, o)| (o.depth, o.score, usize::MAX - *idx))
-        .map(|(idx, _)| idx)
-        .unwrap_or(0)
 }
 
 pub fn think(
@@ -2124,11 +2013,9 @@ pub fn think(
     b: &Board,
     prior: &[u64],
     limits: Limits,
-    stop: &AtomicBool,
-) -> Option<(Move, u64)> {
+    mut on_info: impl FnMut(SearchResult),
+) -> SearchResult {
     table.next_search();
-    let threads = limits.threads.clamp(1, 256);
-    state.resize(threads);
     let now = Instant::now();
     let hard = limits
         .hard_ms
@@ -2148,11 +2035,22 @@ pub fn think(
         .map(|v| v.move_val())
         .find(|m| limits.root_moves.as_ref().map_or(true, |r| r.contains(m)));
     let Some(fallback) = allowed else {
-        if !limits.silent {
-            println!("bestmove 0000");
-            let _ = io::stdout().flush();
-        }
-        return None;
+        let score = if legal.len == 0 && !b.checkers().is_empty() {
+            -MATE
+        } else {
+            0
+        };
+        let (score_type, score_value) = result_score(score);
+        return SearchResult {
+            best_move: "0000".to_string(),
+            score_type,
+            score_value,
+            depth: 0,
+            seldepth: 0,
+            nodes: 0,
+            nps: 0,
+            pv: String::new(),
+        };
     };
 
     let stm_idx = usize::from(b.side_to_move() == Color::Black);
@@ -2160,133 +2058,32 @@ pub fn think(
     let ply_in_game = prior.len();
     let legal_count = legal.len;
 
-    let local_stop = AtomicBool::new(false);
-    let total_nodes = AtomicU64::new(0);
-
-    let (chosen, win_score, sum_nodes) = if threads == 1 {
-        let out = run_worker(
-            0,
-            model,
-            table,
-            &mut state.histories[0],
-            b,
-            reps,
-            root_rep,
-            &limits,
-            stop,
-            &local_stop,
-            hard,
-            &total_nodes,
-            fallback,
-            legal_count,
-            ply_in_game,
-            prev_game_score,
-            now,
-        );
-        (out.best, out.score, out.nodes)
+    let result = run_worker(
+        model,
+        table,
+        &mut state.history,
+        b,
+        reps,
+        root_rep,
+        &limits,
+        hard,
+        fallback,
+        legal_count,
+        ply_in_game,
+        prev_game_score,
+        now,
+        &mut on_info,
+    );
+    state.last_score[stm_idx] = Some(if result.score_type == "mate" {
+        if result.score_value > 0 {
+            MATE - 2 * result.score_value + 1
+        } else {
+            -MATE - 2 * result.score_value - 1
+        }
     } else {
-        let mut hist_iter = state.histories.iter_mut();
-        let h0 = hist_iter.next().unwrap();
-        let outcomes = std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(threads - 1);
-            for (offset, h) in hist_iter.enumerate() {
-                let tid = offset + 1;
-                let reps_c = reps.clone();
-                let lim_ref = &limits;
-                let tt_ref = &*table;
-                let ls_ref = &local_stop;
-                let tn_ref = &total_nodes;
-                handles.push(s.spawn(move || {
-                    run_worker(
-                        tid,
-                        model,
-                        tt_ref,
-                        h,
-                        b,
-                        reps_c,
-                        root_rep,
-                        lim_ref,
-                        stop,
-                        ls_ref,
-                        None,
-                        tn_ref,
-                        fallback,
-                        legal_count,
-                        ply_in_game,
-                        prev_game_score,
-                        now,
-                    )
-                }));
-            }
-            let main_out = run_worker(
-                0,
-                model,
-                table,
-                h0,
-                b,
-                reps,
-                root_rep,
-                &limits,
-                stop,
-                &local_stop,
-                hard,
-                &total_nodes,
-                fallback,
-                legal_count,
-                ply_in_game,
-                prev_game_score,
-                now,
-            );
-            let mut all = Vec::with_capacity(threads);
-            all.push(main_out);
-            for handle in handles {
-                all.push(handle.join().expect("SMP worker panicked"));
-            }
-            all
-        });
-        let win_idx = select_best_thread(&outcomes);
-        let sum_n: u64 = outcomes.iter().map(|o| o.nodes).sum();
-        if win_idx != 0 && !limits.silent {
-            let win = &outcomes[win_idx];
-            let elapsed = now.elapsed().as_millis().max(1) as u64;
-            let score_text = if win.score.abs() >= MATE_THRESHOLD {
-                let m = (MATE - win.score.abs() + 1) / 2;
-                format!("mate {}", if win.score >= 0 { m } else { -m })
-            } else {
-                format!("cp {}", win.score)
-            };
-            println!(
-                "info depth {} seldepth {} score {} nodes {} nps {} hashfull {} tbhits 0 time {} pv {}",
-                win.depth,
-                win.seldepth,
-                score_text,
-                sum_n,
-                sum_n.saturating_mul(1000) / elapsed,
-                table.hashfull(),
-                elapsed,
-                win.pv
-            );
-            let _ = io::stdout().flush();
-        }
-        (outcomes[win_idx].best, outcomes[win_idx].score, sum_n)
-    };
-    state.last_score[stm_idx] = Some(win_score);
-
-    if limits.infinite
-        && limits.depth.is_none()
-        && limits.nodes.is_none()
-        && limits.movetime_ms.is_none()
-        && limits.hard_ms.is_none()
-    {
-        while !stop.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-    if !limits.silent {
-        println!("bestmove {}", format_move(b, chosen, limits.chess960));
-        let _ = io::stdout().flush();
-    }
-    Some((chosen, sum_nodes))
+        result.score_value
+    });
+    result
 }
 
 #[cfg(test)]
@@ -2335,7 +2132,7 @@ mod tests {
     }
     #[test]
     fn tt_entry_size_and_protection() {
-        assert_eq!(std::mem::size_of::<AtomicSlot>(), 16);
+        assert_eq!(std::mem::size_of::<Slot>(), 16);
         assert_eq!(std::mem::size_of::<Bucket>(), 64);
         assert_eq!(std::mem::align_of::<Bucket>(), 64);
         let b: Board = "4k3/P7/8/8/8/8/8/4K3 w - - 0 1".parse().unwrap();
@@ -2390,8 +2187,6 @@ mod tests {
         model: &'a Model,
         tt: &'a Table,
         history: &'a mut History,
-        stop: &'a AtomicBool,
-        local_stop: &'a AtomicBool,
         b: &Board,
         selective: bool,
     ) -> Worker<'a> {
@@ -2399,8 +2194,6 @@ mod tests {
             model,
             tt,
             history,
-            stop,
-            local_stop,
             deadline: None,
             stack: EvalStack::new(model),
             frames: [Node::default(); MAX_PLY],
@@ -2411,11 +2204,6 @@ mod tests {
             max_nodes: None,
             seldepth: 0,
             selective,
-            chess960: false,
-            report_currmove: false,
-            search_start: Instant::now(),
-            current_depth: 0,
-            tid: 0,
             root_moves: None,
             root_node_counts: [(EMPTY, 0); MAX_MOVES],
             root_node_len: 0,
@@ -2425,26 +2213,16 @@ mod tests {
         }
     }
     fn test_net() -> Model {
-        Model::load(std::path::Path::new("embedded")).unwrap()
+        Model::embedded().unwrap()
     }
     #[test]
     fn search_terminal_and_mate() {
         let model = test_net();
-        let stop = AtomicBool::new(false);
-        let local_stop = AtomicBool::new(false);
         let mut tt = Table::new(1);
         for selective in [true, false] {
             let stale: Board = "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1".parse().unwrap();
             let mut hist = History::new();
-            let mut w = test_worker(
-                &model,
-                &tt,
-                &mut hist,
-                &stop,
-                &local_stop,
-                &stale,
-                selective,
-            );
+            let mut w = test_worker(&model, &tt, &mut hist, &stale, selective);
             assert_eq!(w.qsearch(&stale, 0, -10000, -9999).unwrap(), 0);
             assert_eq!(w.search(&stale, 4, 0, -INF, INF, true, None).unwrap(), 0);
             let mate: Board = "7k/6Q1/6K1/8/8/8/8/8 b - - 0 1".parse().unwrap();
@@ -2463,13 +2241,11 @@ mod tests {
     #[test]
     fn root_restriction_and_interrupt() {
         let model = test_net();
-        let stop = AtomicBool::new(false);
-        let local_stop = AtomicBool::new(false);
         let tt = Table::new(1);
         let mut hist = History::new();
         let b = Board::default();
         let m = cozy_chess::util::parse_uci_move(&b, "e2e4").unwrap();
-        let mut w = test_worker(&model, &tt, &mut hist, &stop, &local_stop, &b, true);
+        let mut w = test_worker(&model, &tt, &mut hist, &b, true);
         w.root_moves = Some(vec![m]);
         assert!(w.search(&b, 2, 0, -INF, INF, true, None).is_ok());
         assert_eq!(w.pv[0][0], m);
@@ -2484,17 +2260,48 @@ mod tests {
         assert_eq!(repetition_key(&b), repetition_key(&c));
     }
     #[test]
-    fn smp_multi_thread_search() {
+    fn single_thread_search() {
         let model = test_net();
         let mut tt = Table::new(4);
-        let mut state = SearchState::new(2);
-        let stop = AtomicBool::new(false);
+        let mut state = SearchState::new();
         let b = Board::default();
         let mut lim = Limits::default();
         lim.depth = Some(4);
-        lim.threads = 2;
-        lim.silent = true;
-        let res = think(&model, &mut tt, &mut state, &b, &[], lim, &stop);
-        assert!(res.is_some());
+        let mut callback_depth = 0;
+        let res = think(&model, &mut tt, &mut state, &b, &[], lim, |info| {
+            callback_depth = info.depth;
+        });
+        assert_eq!(res.depth, 4);
+        assert_eq!(callback_depth, 4);
+        assert!(!res.best_move.is_empty());
+    }
+
+    #[test]
+    fn result_score_uses_mate_distance() {
+        assert_eq!(result_score(30_000), ("mate".to_string(), 500));
+        assert_eq!(result_score(-30_000), ("mate".to_string(), -500));
+        assert_eq!(result_score(29_999), ("cp".to_string(), 29_999));
+    }
+
+    #[test]
+    fn startpos_depth_six_reference() {
+        let model = test_net();
+        let mut table = Table::new(1);
+        let mut state = SearchState::new();
+        let mut limits = Limits::default();
+        limits.depth = Some(6);
+        let result = think(
+            &model,
+            &mut table,
+            &mut state,
+            &Board::default(),
+            &[],
+            limits,
+            |_| {},
+        );
+        assert_eq!(result.best_move, "e2e4");
+        assert_eq!(result.score_type, "cp");
+        assert_eq!(result.score_value, 17);
+        assert_eq!(result.nodes, 1532);
     }
 }

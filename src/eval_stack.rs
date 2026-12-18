@@ -271,7 +271,7 @@ impl EvalStack {
 mod tests {
     use super::*;
     fn embedded_v9() -> Model {
-        Model::load(std::path::Path::new("embedded")).expect("Embedded V9 model must load")
+        Model::embedded().expect("Embedded V9 model must load")
     }
     fn synthetic_v9() -> Model {
         let mut ft = vec![0i16; 12288 * 512];
