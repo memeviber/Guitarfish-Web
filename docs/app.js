@@ -98,6 +98,7 @@ const state = {
   initialFen: START_FEN,
   game: new Chess(),
   history: [], // verbose move objects from initialFen
+  branches: [],
   viewPly: 0, // 0..history.length
   flipped: false,
   humanSide: 'w',
@@ -199,6 +200,90 @@ function playSound(kind) {
 
 function getBoardAtPly(ply) {
   return new Chess(ply === 0 ? state.initialFen : state.history[ply - 1].after);
+}
+
+function moveKey(move) {
+  return `${move.from}${move.to}${move.promotion || ''}`;
+}
+
+function branchKey(moves) {
+  return moves.map(moveKey).join(',');
+}
+
+function saveCurrentBranchContinuation(parentPly) {
+  const continuation = state.history.slice(parentPly);
+  if (continuation.length === 0) return;
+  const key = branchKey(continuation);
+  let parent = state.branches.find((branch) => branch.parentPly === parentPly);
+  if (!parent) {
+    parent = { parentPly, variants: [] };
+    state.branches.push(parent);
+  }
+  if (!parent.variants.some((variant) => branchKey(variant.moves) === key)) {
+    parent.variants.push({ moves: continuation.map((move) => ({ ...move })) });
+  }
+}
+
+function rebuildActiveGame() {
+  state.game = new Chess(state.initialFen);
+  for (const move of state.history) {
+    state.game.move({ from: move.from, to: move.to, promotion: move.promotion });
+  }
+  state.viewPly = state.history.length;
+}
+
+function switchBranch(parentPly, variantIndex) {
+  const parent = state.branches.find((branch) => branch.parentPly === parentPly);
+  if (!parent?.variants[variantIndex]) return;
+
+  saveCurrentBranchContinuation(parentPly);
+  const variant = parent.variants[variantIndex];
+  state.history = variant.moves.map((move) => ({ ...move }));
+  rebuildActiveGame();
+  state.reviewResults = [];
+  state.selectedSq = null;
+  state.legalDests = [];
+  state.liveArrow = null;
+  clearBoardMarks();
+  el('branchPanel').classList.add('hidden');
+  renderBoard();
+  if (state.mode === 'review' && el('liveAnalysisToggle').checked) runLiveAnalysis();
+  showToast('Branch opened');
+}
+
+function renderBranchPanel() {
+  const panel = el('branchPanel');
+  const button = el('branchesBtn');
+  const hasBranches = state.branches.length > 0;
+  button.classList.toggle('hidden', !hasBranches);
+  button.textContent = `Branches (${state.branches.length})`;
+  if (!hasBranches) {
+    panel.classList.add('hidden');
+    panel.replaceChildren();
+    return;
+  }
+
+  const rows = [];
+  for (const parent of [...state.branches].sort((a, b) => b.parentPly - a.parentPly)) {
+    const row = document.createElement('div');
+    row.className = 'branch-row';
+    const title = document.createElement('span');
+    title.className = 'branch-title';
+    title.textContent = parent.parentPly === 0 ? 'Start position' : `After move ${parent.parentPly}`;
+    row.appendChild(title);
+
+    parent.variants.forEach((variant, index) => {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'branch-item';
+      const san = variant.moves.map((move) => move.san).join(' ');
+      item.textContent = san || `Branch ${index + 1}`;
+      item.onclick = () => switchBranch(parent.parentPly, index);
+      row.appendChild(item);
+    });
+    rows.push(row);
+  }
+  panel.replaceChildren(...rows);
 }
 
 function getHistoryUciUpTo(ply) {
@@ -428,6 +513,7 @@ function renderBoard() {
 
   renderOverlay();
   renderMoveList();
+  renderBranchPanel();
   updatePlayerBars();
   updateGameActions();
 }
@@ -615,9 +701,11 @@ function checkGameStatus() {
 
 function commitMove(moveObj) {
   if (state.gameEnded) return false;
-  // If a move is played while viewing an earlier position, discard the later branch.
+  // Keep the current continuation as a named branch, then continue from the viewed position.
   if (state.viewPly < state.history.length) {
-    for (let n = state.history.length - state.viewPly; n > 0; n--) state.game.undo();
+    saveCurrentBranchContinuation(state.viewPly);
+    state.history = state.history.slice(0, state.viewPly);
+    state.game = getBoardAtPly(state.viewPly);
     state.reviewResults = [];
   }
 
@@ -1341,6 +1429,7 @@ function startNewGame() {
   state.initialFen = START_FEN;
   state.game = new Chess();
   state.history = [];
+  state.branches = [];
   state.viewPly = 0;
   state.selectedSq = null;
   state.legalDests = [];
@@ -1384,6 +1473,23 @@ function switchMode(mode) {
     state.gameGeneration++;
     state.botThinking = false;
   }
+  if (mode === 'review' && state.mode !== 'review') {
+    clearInterval(state.clocks.timer);
+    state.playStarted = false;
+    state.gameEnded = false;
+    state.initialFen = START_FEN;
+    state.game = new Chess();
+    state.history = [];
+    state.branches = [];
+    state.viewPly = 0;
+    state.selectedSq = null;
+    state.legalDests = [];
+    state.liveArrow = null;
+    clearBoardMarks();
+    state.reviewResults = [];
+    el('accuracyBox').classList.add('hidden');
+    el('classSummary').classList.add('hidden');
+  }
   if (state.mode === 'review' && mode !== 'review') {
     el('liveAnalysisToggle').checked = false;
     cancelLiveAnalysis({ resetWorker: true, message: 'Live analysis stopped.' });
@@ -1411,6 +1517,9 @@ function switchMode(mode) {
 function bindEvents() {
   el('modePlayBtn').onclick = () => switchMode('play');
   el('modeReviewBtn').onclick = () => switchMode('review');
+  el('branchesBtn').onclick = () => {
+    el('branchPanel').classList.toggle('hidden');
+  };
   el('newGameBtn').onclick = startNewGame;
   el('flipBtn').onclick = () => { state.flipped = !state.flipped; renderBoard(); };
   el('themeSelect').onchange = (e) => { el('board').className = `board theme-${e.target.value}`; };

@@ -118,6 +118,12 @@ button:focus-visible, select:focus-visible, textarea:focus-visible {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-height: 44px;
+  padding: 5px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
 }
 
 .status-pill {
@@ -558,6 +564,13 @@ button:focus-visible, select:focus-visible, textarea:focus-visible {
   cursor: pointer;
   font-size: 14px;
 }
+.icon-btn {
+  width: 34px;
+  height: 34px;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+}
 .icon-btn.active { border-color: var(--accent); color: var(--accent); }
 
 .toggle-row {
@@ -742,6 +755,51 @@ button:focus-visible, select:focus-visible, textarea:focus-visible {
   cursor: pointer;
 }
 .mini-btn:hover { color: var(--text); }
+
+.branch-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 7px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.branch-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.branch-title {
+  flex: 0 0 100%;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.branch-item {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface-2);
+  color: var(--text);
+  padding: 7px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.branch-item:hover {
+  border-color: rgba(129, 182, 76, 0.55);
+  color: var(--accent-hover);
+}
 
 .move-list {
   height: clamp(150px, 30vh, 220px);
