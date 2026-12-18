@@ -6,6 +6,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PKG_DIR = ROOT / "docs" / "pkg"
 GLUE_PATH = PKG_DIR / "guitarfish_wasm.js"
 WASM_PATH = PKG_DIR / "guitarfish_wasm_bg.wasm"
+MODEL_PATH = ROOT / "models" / "guitarfish_v9.gfnet"
 LIBRARY_PATH = ROOT / "docs" / "guitarfish-wasm.bundle.js"
 WORKER_PATH = ROOT / "docs" / "guitarfish-worker.bundle.js"
 
@@ -13,6 +14,8 @@ WORKER_PATH = ROOT / "docs" / "guitarfish-worker.bundle.js"
 glue = GLUE_PATH.read_text(encoding="utf-8")
 wasm = WASM_PATH.read_bytes()
 encoded = base64.b64encode(wasm).decode("ascii")
+full_model = MODEL_PATH.read_bytes()
+encoded_full_model = base64.b64encode(full_model).decode("ascii")
 
 embedded_header = f"""
 // Embedded by tools/pack_wasm_bundle.py. This module contains the complete
@@ -58,11 +61,25 @@ LIBRARY_PATH.write_text(glue, encoding="utf-8")
 worker_handler = r"""
 
 let engine = null;
+const __guitarfish_full_model_base64 = "__GFNET_FULL_MODEL_BASE64__";
+
+function __guitarfish_full_model_bytes() {
+  const binary = atob(__guitarfish_full_model_base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
 
 const handlers = {
-  async init({ wasmUrl, hashMb = 32 }) {
+  async init({ wasmUrl, hashMb = 32, model = 'mini' }) {
     await __wbg_init(wasmUrl);
-    engine = new WasmEngine(hashMb);
+    let modelBytes;
+    if (model === 'full') {
+      modelBytes = __guitarfish_full_model_bytes();
+    }
+    engine = new WasmEngine(hashMb, modelBytes);
     return true;
   },
   search: (p, id) => engine.search(p.fen, p.historyMoves || [], p.options || {},
@@ -84,6 +101,7 @@ self.onmessage = async ({ data: { id, type, payload = {} } = {} }) => {
 };
 """
 
+worker_handler = worker_handler.replace("__GFNET_FULL_MODEL_BASE64__", encoded_full_model, 1)
 WORKER_PATH.write_text(glue + worker_handler, encoding="utf-8")
 print(f"Created {LIBRARY_PATH} ({LIBRARY_PATH.stat().st_size} bytes)")
 print(f"Created {WORKER_PATH} ({WORKER_PATH.stat().st_size} bytes)")

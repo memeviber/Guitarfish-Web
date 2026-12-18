@@ -25,8 +25,12 @@ pub struct WasmEngine {
 #[wasm_bindgen]
 impl WasmEngine {
     #[wasm_bindgen(constructor)]
-    pub fn new(hash_mb: usize) -> Result<WasmEngine, JsValue> {
-        let model = Model::embedded().map_err(|error| JsValue::from_str(&error))?;
+    pub fn new(hash_mb: usize, model_bytes: Option<Vec<u8>>) -> Result<WasmEngine, JsValue> {
+        let model = match model_bytes {
+            Some(bytes) => Model::from_bytes(&bytes),
+            None => Model::embedded(),
+        }
+        .map_err(|error| JsValue::from_str(&error))?;
         Ok(Self {
             model,
             table: Table::new(hash_mb),

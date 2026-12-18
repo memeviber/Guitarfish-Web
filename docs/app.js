@@ -104,6 +104,7 @@ const state = {
   game: new Chess(),
   history: [], // verbose move objects from initialFen
   branches: [],
+  activeBranch: null,
   viewPly: 0, // 0..history.length
   flipped: false,
   humanSide: 'w',
@@ -131,7 +132,24 @@ const state = {
 
 const boardSquares = new Map();
 let boardOrientation = null;
-const client = new GuitarfishClient('./guitarfish-worker.bundle.js', 32);
+let chartDragPointerId = null;
+let chartDragStartX = 0;
+let chartDragLastPly = null;
+let suppressChartClick = false;
+const storedModel = localStorage.getItem('guitarfish-engine-model');
+const initialModel = storedModel === 'full' ? 'full' : 'mini';
+el('modelSelect').value = initialModel;
+const client = new GuitarfishClient('./guitarfish-worker.bundle.js', 32, initialModel);
+
+function applyTheme(theme) {
+  const allowedThemes = new Set(['green', 'brown', 'slate']);
+  const selectedTheme = allowedThemes.has(theme) ? theme : 'green';
+  el('themeSelect').value = selectedTheme;
+  el('board').className = `board theme-${selectedTheme}`;
+  localStorage.setItem('guitarfish-board-theme', selectedTheme);
+}
+
+applyTheme(localStorage.getItem('guitarfish-board-theme'));
 
 client.readyPromise
   .then(() => {
@@ -216,16 +234,27 @@ function branchKey(moves) {
 
 function saveCurrentBranchContinuation(parentPly) {
   const continuation = state.history.slice(parentPly);
-  if (continuation.length === 0) return;
+  if (continuation.length === 0) return null;
   const key = branchKey(continuation);
-  let parent = state.branches.find((branch) => branch.parentPly === parentPly);
+  const prefixMoves = state.history.slice(0, parentPly).map((move) => ({ ...move }));
+  const prefixKey = branchKey(prefixMoves);
+  let parent = state.branches.find((branch) =>
+    branch.parentPly === parentPly && branchKey(branch.prefixMoves) === prefixKey);
   if (!parent) {
-    parent = { parentPly, variants: [] };
+    parent = { parentPly, prefixMoves, variants: [] };
     state.branches.push(parent);
   }
-  if (!parent.variants.some((variant) => branchKey(variant.moves) === key)) {
-    parent.variants.push({ moves: continuation.map((move) => ({ ...move })) });
+  let variant = parent.variants.find((item) => branchKey(item.moves) === key);
+  if (!variant) {
+    variant = {
+      parentPly,
+      prefixMoves,
+      moves: continuation.map((move) => ({ ...move })),
+    };
+    parent.variants.push(variant);
   }
+  variant.parentPly = parentPly;
+  return variant;
 }
 
 function rebuildActiveGame() {
@@ -236,13 +265,20 @@ function rebuildActiveGame() {
   state.viewPly = state.history.length;
 }
 
-function switchBranch(parentPly, variantIndex) {
-  const parent = state.branches.find((branch) => branch.parentPly === parentPly);
+function switchBranch(parent, variantIndex, targetPly = null) {
   if (!parent?.variants[variantIndex]) return;
 
-  saveCurrentBranchContinuation(parentPly);
+  saveCurrentBranchContinuation(parent.parentPly);
   const variant = parent.variants[variantIndex];
-  state.history = variant.moves.map((move) => ({ ...move }));
+  variant.parentPly = parent.parentPly;
+  state.activeBranch = variant;
+  const prefixMoves = variant.prefixMoves
+    ? variant.prefixMoves.map((move) => ({ ...move }))
+    : state.history.slice(0, parent.parentPly).map((move) => ({ ...move }));
+  state.history = [
+    ...prefixMoves,
+    ...variant.moves.map((move) => ({ ...move })),
+  ];
   rebuildActiveGame();
   state.reviewResults = [];
   state.selectedSq = null;
@@ -250,7 +286,11 @@ function switchBranch(parentPly, variantIndex) {
   state.liveArrow = null;
   clearBoardMarks();
   el('branchPanel').classList.add('hidden');
+  state.viewPly = targetPly
+    ? Math.max(0, Math.min(state.history.length, targetPly))
+    : state.history.length;
   renderBoard();
+  if (state.mode === 'play' && !state.game.isGameOver()) refreshPlayEvaluation();
   if (state.mode === 'review' && el('liveAnalysisToggle').checked) runLiveAnalysis();
   showToast('Branch opened');
 }
@@ -258,9 +298,10 @@ function switchBranch(parentPly, variantIndex) {
 function renderBranchPanel() {
   const panel = el('branchPanel');
   const button = el('branchesBtn');
-  const hasBranches = state.branches.length > 0;
+  const branchCount = state.branches.reduce((count, branch) => count + branch.variants.length, 0);
+  const hasBranches = branchCount > 0;
   button.classList.toggle('hidden', !hasBranches);
-  button.textContent = `Branches (${state.branches.length})`;
+  button.textContent = `Branches (${branchCount})`;
   if (!hasBranches) {
     panel.classList.add('hidden');
     panel.replaceChildren();
@@ -279,10 +320,12 @@ function renderBranchPanel() {
     parent.variants.forEach((variant, index) => {
       const item = document.createElement('button');
       item.type = 'button';
-      item.className = 'branch-item';
+      const isActive = variant === state.activeBranch;
+      item.className = `branch-item${isActive ? ' active' : ''}`;
       const san = variant.moves.map((move) => move.san).join(' ');
-      item.textContent = san || `Branch ${index + 1}`;
-      item.onclick = () => switchBranch(parent.parentPly, index);
+      item.textContent = `(${index + 1}) ${san || 'Empty branch'}`;
+      if (isActive) item.setAttribute('aria-current', 'true');
+      item.onclick = () => switchBranch(parent, index);
       row.appendChild(item);
     });
     rows.push(row);
@@ -292,10 +335,27 @@ function renderBranchPanel() {
 
 function getHistoryUciUpTo(ply) {
   if (state.initialFen !== START_FEN) return [];
-  return state.history.slice(0, ply).map((m) => m.from + m.to + (m.promotion || ''));
+
+  const board = new Chess(state.initialFen);
+  const moves = [];
+  for (const move of state.history.slice(0, ply)) {
+    const uci = move.from + move.to + (move.promotion || '');
+    try {
+      const replayed = board.move({
+        from: move.from,
+        to: move.to,
+        promotion: move.promotion,
+      });
+      if (!replayed) return [];
+      moves.push(uci);
+    } catch {
+      return [];
+    }
+  }
+  return moves;
 }
 
-function refreshPlayEvaluation() {
+function refreshPlayEvaluation(ply = state.viewPly) {
   if (!state.wasmReady) {
     updateEvalBar(0);
     return;
@@ -303,15 +363,17 @@ function refreshPlayEvaluation() {
 
   const requestId = ++state.playEvalGeneration;
   const gameGeneration = state.gameGeneration;
-  const fen = state.game.fen();
-  const turn = state.game.turn();
-  const historyMoves = getHistoryUciUpTo(state.history.length);
+  const targetPly = Math.max(0, Math.min(state.history.length, ply));
+  const board = getBoardAtPly(targetPly);
+  const fen = board.fen();
+  const turn = board.turn();
+  const historyMoves = getHistoryUciUpTo(targetPly);
   const applyResult = (result) => {
     if (
       requestId !== state.playEvalGeneration
       || gameGeneration !== state.gameGeneration
       || state.mode !== 'play'
-      || state.game.fen() !== fen
+      || state.viewPly !== targetPly
       || result?.scoreValue === undefined
     ) return;
 
@@ -358,7 +420,7 @@ function renderOverlay() {
   let html = `
     <defs>
       <marker id="arrowHead" markerWidth="4" markerHeight="4" refX="2.5" refY="2" orient="auto">
-        <path d="M0,0 L4,2 L0,4 Z" fill="rgba(129, 182, 76, 0.88)" />
+        <path d="M0,0 L4,2 L0,4 Z" fill="var(--accent)" />
       </marker>
       <marker id="markArrowHead" markerWidth="4" markerHeight="4" refX="2.5" refY="2" orient="auto">
         <path d="M0,0 L4,2 L0,4 Z" fill="#df4b55" />
@@ -383,7 +445,7 @@ function renderOverlay() {
     const len = Math.hypot(dx, dy) || 1;
     const bx = b.x - (dx / len) * 22;
     const by = b.y - (dy / len) * 22;
-    html += `<line x1="${a.x}" y1="${a.y}" x2="${bx}" y2="${by}" stroke="rgba(129, 182, 76, 0.85)" stroke-width="16" stroke-linecap="round" marker-end="url(#arrowHead)" />`;
+    html += `<line x1="${a.x}" y1="${a.y}" x2="${bx}" y2="${by}" stroke="var(--accent)" stroke-width="16" stroke-linecap="round" marker-end="url(#arrowHead)" />`;
   }
 
   for (const square of state.boardMarks.squares) {
@@ -522,6 +584,71 @@ function renderBoard() {
   updateGameActions();
 }
 
+function createInlineBranch(parentPly) {
+  const prefixKey = branchKey(state.history.slice(0, parentPly));
+  const parent = state.branches.find((branch) =>
+    branch.parentPly === parentPly && branchKey(branch.prefixMoves) === prefixKey);
+  if (!parent) return null;
+
+  const block = document.createElement('div');
+  block.className = 'variation-block';
+
+  parent.variants.forEach((variant, variantIndex) => {
+    const isActive = variant === state.activeBranch;
+    const line = document.createElement('div');
+    line.className = `variation-line${isActive ? ' variation-line-active' : ''}`;
+    const label = document.createElement('span');
+    label.className = 'variation-label';
+    label.textContent = `(${variantIndex + 1})`;
+    line.appendChild(label);
+
+    if (isActive) {
+      const activeLabel = document.createElement('button');
+      activeLabel.type = 'button';
+      activeLabel.className = 'variation-active-label';
+      activeLabel.textContent = 'Active line';
+      activeLabel.title = 'Open the active variation';
+      activeLabel.onclick = () => switchBranch(parent, variantIndex);
+      line.appendChild(activeLabel);
+      block.appendChild(line);
+      return;
+    }
+
+    const board = new Chess(state.initialFen);
+    const prefix = variant.prefixMoves || parent.prefixMoves;
+    for (const move of prefix) {
+      board.move({ from: move.from, to: move.to, promotion: move.promotion });
+    }
+
+    variant.moves.forEach((move, index) => {
+      const turn = board.turn();
+      const moveNumber = board.moveNumber();
+      if (turn === 'w') {
+        const number = document.createElement('span');
+        number.className = 'variation-number';
+        number.textContent = `${moveNumber}.`;
+        line.appendChild(number);
+      } else if (index === 0) {
+        const number = document.createElement('span');
+        number.className = 'variation-number';
+        number.textContent = `${moveNumber}...`;
+        line.appendChild(number);
+      }
+
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'variation-move';
+      button.textContent = move.san;
+      button.title = `Open variation ${variantIndex + 1} at move ${parentPly + index + 1}`;
+      button.onclick = () => switchBranch(parent, variantIndex, parentPly + index + 1);
+      line.appendChild(button);
+      board.move({ from: move.from, to: move.to, promotion: move.promotion });
+    });
+    block.appendChild(line);
+  });
+  return block;
+}
+
 function renderMoveList() {
   const box = el('moveList');
   const scrollTop = box.scrollTop;
@@ -575,6 +702,23 @@ function renderMoveList() {
       }
     }
     rows.push(row);
+  }
+
+  let insertedBlocks = 0;
+  for (const parent of [...state.branches].sort((a, b) => a.parentPly - b.parentPly)) {
+    if (branchKey(parent.prefixMoves) !== branchKey(state.history.slice(0, parent.parentPly))) {
+      continue;
+    }
+    if (parent.parentPly === 0) {
+      const block = createInlineBranch(0);
+      if (block) rows.unshift(block);
+      insertedBlocks++;
+      continue;
+    }
+    const rowIndex = Math.ceil(parent.parentPly / 2) - 1;
+    const block = createInlineBranch(parent.parentPly);
+    if (block) rows.splice(rowIndex + 1 + insertedBlocks, 0, block);
+    insertedBlocks++;
   }
 
   box.replaceChildren(...rows);
@@ -707,9 +851,14 @@ function checkGameStatus() {
 
 function commitMove(moveObj) {
   if (state.gameEnded) return false;
+  const branchToUpdate = state.activeBranch
+    && state.viewPly > state.activeBranch.parentPly
+    ? state.activeBranch
+    : null;
   // Keep the current continuation as a named branch, then continue from the viewed position.
   if (state.viewPly < state.history.length) {
     saveCurrentBranchContinuation(state.viewPly);
+    if (!branchToUpdate) state.activeBranch = null;
     state.history = state.history.slice(0, state.viewPly);
     state.game = getBoardAtPly(state.viewPly);
     state.reviewResults = [];
@@ -727,6 +876,14 @@ function commitMove(moveObj) {
 
   state.history = state.game.history({ verbose: true });
   state.viewPly = state.history.length;
+  if (branchToUpdate) {
+    branchToUpdate.prefixMoves = state.history
+      .slice(0, branchToUpdate.parentPly)
+      .map((move) => ({ ...move }));
+    branchToUpdate.moves = state.history
+      .slice(branchToUpdate.parentPly)
+      .map((move) => ({ ...move }));
+  }
   state.selectedSq = null;
   state.legalDests = [];
   state.liveArrow = null;
@@ -737,6 +894,10 @@ function commitMove(moveObj) {
 
   renderBoard();
   checkGameStatus();
+
+  if (state.mode === 'play' && !state.game.isGameOver()) {
+    refreshPlayEvaluation();
+  }
 
   if (state.mode === 'review' && el('liveAnalysisToggle').checked) {
     runLiveAnalysis();
@@ -815,12 +976,6 @@ async function triggerBotMove() {
       const res = await client.playBot(fen, histUci, preset);
       if (generation !== state.gameGeneration) return;
       bestMoveUci = res.bestMove;
-      const evalObj = res.eval || res;
-      if (evalObj && evalObj.scoreValue !== undefined) {
-        const stmTurn = state.game.turn();
-        const whiteCp = stmTurn === 'w' ? evalObj.scoreValue : -evalObj.scoreValue;
-        updateEvalBar(whiteCp, evalObj.scoreType, evalObj.scoreValue);
-      }
     } else {
       // Lightweight fallback for trying the UI before building WASM.
       await new Promise((r) => setTimeout(r, 250));
@@ -1056,6 +1211,8 @@ function jumpToPly(ply) {
     updateEvalBar(rev.whiteCp, rev.scoreType, rev.scoreValue);
   } else if (state.viewPly === 0 && state.reviewResults[0]) {
     updateEvalBar(state.reviewResults[0].beforeWhiteCp);
+  } else if (state.mode === 'play') {
+    refreshPlayEvaluation(state.viewPly);
   }
   renderBoard();
   renderEvalChart();
@@ -1095,6 +1252,18 @@ function formatPrincipalVariation(fen, pv) {
     formatted.push(`${prefix}${move.san}`);
   }
   return formatted.join(' ');
+}
+
+function getValidBestMove(board, uci) {
+  if (typeof uci !== 'string') return null;
+  const normalized = uci.trim().toLowerCase();
+  if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/i.test(normalized)) return null;
+  const from = normalized.slice(0, 2);
+  const to = normalized.slice(2, 4);
+  const promotion = normalized[4] || undefined;
+  const move = board.moves({ square: from, verbose: true }).find((candidate) =>
+    candidate.to === to && (!promotion || candidate.promotion === promotion));
+  return move ? normalized : null;
 }
 
 function restoreReviewedEvaluation() {
@@ -1148,12 +1317,18 @@ function cancelLiveAnalysis({ resetWorker = false, message = 'Live analysis is o
 
 function reportLiveAnalysisResult(request, result) {
   if (!liveRequestIsCurrent(request) || !result?.bestMove) return;
+  const bestMove = getValidBestMove(request.board, result.bestMove);
+  if (!bestMove) {
+    state.liveArrow = null;
+    renderOverlay();
+    return;
+  }
 
   const whiteCp = request.board.turn() === 'w' ? result.scoreValue : -result.scoreValue;
   updateEvalBar(whiteCp, result.scoreType, result.scoreValue);
   el('engineStats').textContent = `d${result.depth} · ${Math.round((result.nps || 0) / 1000)} kN/s`;
-  el('livePvLine').textContent = formatPrincipalVariation(request.fen, result.pv || result.bestMove) || result.bestMove;
-  state.liveArrow = { from: result.bestMove.slice(0, 2), to: result.bestMove.slice(2, 4) };
+  el('livePvLine').textContent = formatPrincipalVariation(request.fen, result.pv || bestMove) || bestMove;
+  state.liveArrow = { from: bestMove.slice(0, 2), to: bestMove.slice(2, 4) };
   renderOverlay();
 }
 
@@ -1165,14 +1340,18 @@ async function startLiveAnalysis(request) {
   try {
     const result = await client.analyze(request.fen, request.historyMoves, { movetimeMs: 1500 }, (info) => {
       if (!liveRequestIsCurrent(request)) return;
+      const bestMove = getValidBestMove(request.board, info.bestMove);
+      if (!bestMove) {
+        state.liveArrow = null;
+        renderOverlay();
+        return;
+      }
       const whiteCp = request.board.turn() === 'w' ? info.scoreValue : -info.scoreValue;
       updateEvalBar(whiteCp, info.scoreType, info.scoreValue);
       el('engineStats').textContent = `d${info.depth} · ${Math.round((info.nps || 0) / 1000)} kN/s`;
-      el('livePvLine').textContent = formatPrincipalVariation(request.fen, info.pv || info.bestMove) || info.bestMove;
-      if (info.bestMove) {
-        state.liveArrow = { from: info.bestMove.slice(0, 2), to: info.bestMove.slice(2, 4) };
-        renderOverlay();
-      }
+      el('livePvLine').textContent = formatPrincipalVariation(request.fen, info.pv || bestMove) || bestMove;
+      state.liveArrow = { from: bestMove.slice(0, 2), to: bestMove.slice(2, 4) };
+      renderOverlay();
     });
     reportLiveAnalysisResult(request, result);
   } catch (error) {
@@ -1306,22 +1485,64 @@ function renderEvalChart() {
   }).join('');
   const currentPoint = plotPoints[Math.max(0, Math.min(n, state.viewPly))];
   svg.innerHTML = `
-    <line x1="0" y1="${mid}" x2="${w}" y2="${mid}" stroke="#444038" stroke-width="1" />
-    <polygon points="${area}" fill="rgba(238, 238, 210, 0.25)" />
-    <polyline points="${pointList}" fill="none" stroke="#81b64c" stroke-width="2" />
-    <line x1="${currentPoint.x.toFixed(1)}" y1="2" x2="${currentPoint.x.toFixed(1)}" y2="${h - 2}" stroke="#81b64c" stroke-width="1" opacity="0.8" pointer-events="none" />
+    <line x1="0" y1="${mid}" x2="${w}" y2="${mid}" stroke="var(--border)" stroke-width="1" />
+    <polygon points="${area}" fill="var(--chart-fill)" />
+    <polyline points="${pointList}" fill="none" stroke="var(--accent)" stroke-width="2" />
+    <line x1="${currentPoint.x.toFixed(1)}" y1="2" x2="${currentPoint.x.toFixed(1)}" y2="${h - 2}" stroke="var(--accent)" stroke-width="1" opacity="0.8" pointer-events="none" />
     ${markers}
   `;
 
+  const plyAtX = (clientX) => {
+    const rect = svg.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    return Math.round(ratio * n);
+  };
+  const jumpIfChanged = (ply) => {
+    if (ply === state.viewPly) return;
+    jumpToPly(ply);
+  };
+  svg.onpointerdown = (e) => {
+    if (e.button !== 0) return;
+    chartDragPointerId = e.pointerId;
+    chartDragStartX = e.clientX;
+    chartDragLastPly = plyAtX(e.clientX);
+    suppressChartClick = false;
+    svg.setPointerCapture(e.pointerId);
+    const marker = e.target.closest('[data-ply]');
+    jumpIfChanged(marker ? Number(marker.dataset.ply) : chartDragLastPly);
+  };
+  svg.onpointermove = (e) => {
+    if (chartDragPointerId !== e.pointerId) return;
+    if (Math.abs(e.clientX - chartDragStartX) > 3) suppressChartClick = true;
+    const ply = plyAtX(e.clientX);
+    if (ply !== chartDragLastPly) {
+      chartDragLastPly = ply;
+      jumpIfChanged(ply);
+    }
+  };
+  svg.onpointerup = (e) => {
+    if (chartDragPointerId !== e.pointerId) return;
+    if (svg.hasPointerCapture(e.pointerId)) svg.releasePointerCapture(e.pointerId);
+    chartDragPointerId = null;
+    chartDragLastPly = null;
+    setTimeout(() => { suppressChartClick = false; }, 0);
+  };
+  svg.onpointercancel = () => {
+    chartDragPointerId = null;
+    chartDragLastPly = null;
+    suppressChartClick = false;
+  };
   svg.onclick = (e) => {
+    if (suppressChartClick) {
+      suppressChartClick = false;
+      return;
+    }
     const marker = e.target.closest('[data-ply]');
     if (marker) {
       jumpToPly(Number(marker.dataset.ply));
       return;
     }
-    const rect = svg.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    jumpToPly(Math.round(ratio * n));
+    jumpIfChanged(plyAtX(e.clientX));
   };
   svg.onkeydown = (e) => {
     const marker = e.target.closest('[data-ply]');
@@ -1442,6 +1663,7 @@ function startNewGame() {
   state.game = new Chess();
   state.history = [];
   state.branches = [];
+  state.activeBranch = null;
   state.viewPly = 0;
   state.selectedSq = null;
   state.legalDests = [];
@@ -1465,7 +1687,9 @@ function startNewGame() {
   }
 
   if (state.wasmReady) {
+    const gameGeneration = state.gameGeneration;
     client.clearHash().catch((error) => {
+      if (gameGeneration !== state.gameGeneration) return;
       console.error('Failed to clear the engine hash:', error);
       showToast('Could not clear the engine hash.');
     });
@@ -1477,6 +1701,7 @@ function startNewGame() {
     triggerBotMove();
   } else {
     setStatus(state.wasmReady ? 'Your turn' : 'Demo mode', state.wasmReady ? 'ready' : 'demo');
+    if (state.mode === 'play' && state.wasmReady) refreshPlayEvaluation();
   }
 }
 
@@ -1525,9 +1750,37 @@ function bindEvents() {
   el('branchesBtn').onclick = () => {
     el('branchPanel').classList.toggle('hidden');
   };
+  el('modelSelect').onchange = async (event) => {
+    const model = event.target.value === 'full' ? 'full' : 'mini';
+    localStorage.setItem('guitarfish-engine-model', model);
+    state.gameGeneration++;
+    state.botThinking = false;
+    if (state.liveAnalysisTask) cancelLiveAnalysis();
+    state.wasmReady = false;
+    setStatus(model === 'full' ? 'Loading full model...' : 'Loading mini model...', 'loading');
+    el('modelSelect').disabled = true;
+    try {
+      await client.hardReset(model);
+      state.wasmReady = true;
+      setStatus('WASM ready', 'ready');
+      if (state.mode === 'review' && el('liveAnalysisToggle').checked) runLiveAnalysis();
+      if (state.mode === 'play' && state.game.turn() !== state.humanSide && !state.game.isGameOver()) {
+        triggerBotMove();
+      } else if (state.mode === 'play') {
+        refreshPlayEvaluation();
+      }
+    } catch (error) {
+      console.error('Failed to switch the engine model:', error);
+      setStatus('Engine model failed to load', 'error');
+      showToast('Could not load the selected engine model.');
+    } finally {
+      el('modelSelect').disabled = false;
+      updateGameActions();
+    }
+  };
   el('newGameBtn').onclick = startNewGame;
   el('flipBtn').onclick = () => { state.flipped = !state.flipped; renderBoard(); };
-  el('themeSelect').onchange = (e) => { el('board').className = `board theme-${e.target.value}`; };
+  el('themeSelect').onchange = (e) => applyTheme(e.target.value);
   el('soundToggle').onclick = (e) => {
     state.soundOn = !state.soundOn;
     e.target.classList.toggle('active', state.soundOn);
@@ -1625,6 +1878,8 @@ function bindEvents() {
     state.gameEnded = testGame.isGameOver();
     state.game = testGame;
     state.history = testGame.history({ verbose: true });
+    state.branches = [];
+    state.activeBranch = null;
     state.viewPly = state.history.length;
     state.reviewResults = [];
     state.liveArrow = null;

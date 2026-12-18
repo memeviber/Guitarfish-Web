@@ -1,10 +1,17 @@
 let engine = null;
 
 const handlers = {
-  async init({ wasmJsUrl = './pkg/guitarfish_wasm.js', wasmUrl, hashMb = 32 }) {
+  async init({ wasmJsUrl = './pkg/guitarfish_wasm.js', wasmUrl, hashMb = 32, model = 'mini' }) {
     const mod = await import(wasmJsUrl);
     await mod.default(wasmUrl);
-    engine = new mod.WasmEngine(hashMb);
+    let modelBytes;
+    if (model === 'full') {
+      const modelUrl = new URL('../models/guitarfish_v9.gfnet', self.location.href);
+      const response = await fetch(modelUrl);
+      if (!response.ok) throw new Error(`Could not load full engine model (${response.status})`);
+      modelBytes = new Uint8Array(await response.arrayBuffer());
+    }
+    engine = new mod.WasmEngine(hashMb, modelBytes);
     return true;
   },
   search: (p, id) => engine.search(p.fen, p.historyMoves || [], p.options || {},

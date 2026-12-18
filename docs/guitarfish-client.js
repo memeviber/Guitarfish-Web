@@ -46,8 +46,8 @@ const classifyMove = (loss, cpLoss, isTopMove, brilliant, great) => {
 };
 
 export class GuitarfishClient {
-  constructor(workerUrl, hashMb = 32) {
-    Object.assign(this, { workerUrl, hashMb, nextId: 1, pending: new Map(), worker: null });
+  constructor(workerUrl, hashMb = 32, model = 'mini') {
+    Object.assign(this, { workerUrl, hashMb, model, nextId: 1, pending: new Map(), worker: null });
     this.readyPromise = this._spawn();
   }
 
@@ -70,7 +70,7 @@ export class GuitarfishClient {
       else p.resolve(payload);
     };
     worker.onerror = (e) => this._failAll(new Error(e?.message || 'Worker load failed'));
-    return this._call('init', { hashMb: this.hashMb });
+    return this._call('init', { hashMb: this.hashMb, model: this.model });
   }
 
   _call(type, payload = {}, onInfo) {
@@ -201,9 +201,10 @@ export class GuitarfishClient {
     };
   }
 
-  hardReset() {
+  hardReset(model = this.model) {
     this._failAll(new Error('WASM worker was reset'));
     this.worker?.terminate();
+    this.model = model;
     return (this.readyPromise = this._spawn());
   }
 }

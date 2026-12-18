@@ -86,6 +86,14 @@
           <button id="modeReviewBtn" class="tab-btn">Analysis & Review</button>
         </div>
 
+        <label class="field engine-model-field">
+          <span>Engine model</span>
+          <select id="modelSelect" class="ctrl-select">
+            <option value="mini">V9 Mini (~3 MB)</option>
+            <option value="full">V9 Full (~6 MB, heavier)</option>
+          </select>
+        </label>
+
         <!-- Play Mode Controls -->
         <div id="playControls" class="panel-section">
           <div class="control-grid">
@@ -167,7 +175,7 @@
             <span>Game evaluation</span>
             <span class="eval-chart-legend"><i aria-hidden="true"></i>Notable moves</span>
           </div>
-          <svg id="evalChartSvg" class="eval-chart hidden" viewBox="0 0 320 76" preserveAspectRatio="none" role="group" aria-label="Game evaluation. Click the chart or a marker to navigate to a position."></svg>
+          <svg id="evalChartSvg" class="eval-chart hidden" viewBox="0 0 320 76" preserveAspectRatio="none" role="group" aria-label="Game evaluation by move. Click or drag along the chart to navigate to a position."></svg>
         </div>
 
         <!-- Move List & Navigation -->
