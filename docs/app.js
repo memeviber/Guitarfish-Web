@@ -1000,7 +1000,7 @@ function checkGameStatus() {
 }
 
 function commitMove(moveObj) {
-  if (state.gameEnded) return false;
+  if (state.mode === 'play' && state.gameEnded) return false;
   ensureBranchTree();
   const ply = state.mode === 'play' ? state.history.length : state.viewPly;
   const atEnd = ply === state.history.length;
@@ -1226,7 +1226,7 @@ function askPromotion(color) {
 }
 
 async function tryUserMove(from, to) {
-  if (state.botThinking || state.gameEnded) return;
+  if (state.botThinking || (state.mode === 'play' && state.gameEnded)) return;
   if (state.mode === 'play' && state.game.turn() !== state.humanSide) return;
 
   const generation = state.gameGeneration;
@@ -1239,7 +1239,7 @@ async function tryUserMove(from, to) {
     promotion = await askPromotion(viewGame.turn());
   }
 
-  if (generation !== state.gameGeneration || state.gameEnded) return;
+  if (generation !== state.gameGeneration || (state.mode === 'play' && state.gameEnded)) return;
   if (commitMove({ from, to, promotion }) && state.mode === 'play' && !state.game.isGameOver()) {
     triggerBotMove();
   }
@@ -1283,7 +1283,7 @@ function setupBoardPointer() {
       clearBoardMarks();
       renderOverlay();
     }
-    if (state.gameEnded) return;
+    if (state.mode === 'play' && state.gameEnded) return;
 
     if (state.selectedSq && state.legalDests.includes(sq)) {
       tapMoveTarget = sq;
@@ -2065,7 +2065,7 @@ function bindEvents() {
     state.gameGeneration++;
     state.botThinking = false;
     state.playStarted = false;
-    state.gameEnded = testGame.isGameOver();
+    state.gameEnded = false;
     state.game = testGame;
     state.history = testGame.history({ verbose: true });
     resetBranches(state.history);

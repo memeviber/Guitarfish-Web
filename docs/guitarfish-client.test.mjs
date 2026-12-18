@@ -30,6 +30,37 @@ const position = (overrides = {}) => ({
   ...overrides,
 });
 
+test('uses deeper, time-bounded searches and avoids random blunders at stronger presets', async (t) => {
+  const searchOptions = [];
+  let legalMovesCalls = 0;
+  const client = Object.create(GuitarfishClient.prototype);
+  client.analyze = async (_fen, _history, options) => {
+    searchOptions.push(options);
+    return { bestMove: 'e2e4', scoreType: 'cp', scoreValue: 0 };
+  };
+  client.legalMoves = async () => {
+    legalMovesCalls++;
+    return [];
+  };
+
+  for (const [preset, expectedDepth, expectedMovetimeMs, shouldAvoidMistakes] of [
+    ['elo800', 4, 700, false],
+    ['elo1200', 8, 1200, false],
+    ['elo1600', 14, 1800, true],
+    ['elo2000', 16, 2500, true],
+    ['elo2200', 18, 3500, true],
+    ['boss', 20, 4500, true],
+  ]) {
+    await t.test(preset, async () => {
+      searchOptions.length = 0;
+      legalMovesCalls = 0;
+      await client.playBot('fen', [], preset);
+      assert.deepEqual(searchOptions, [{ depth: expectedDepth, movetimeMs: expectedMovetimeMs }]);
+      if (shouldAvoidMistakes) assert.equal(legalMovesCalls, 0);
+    });
+  }
+});
+
 test('marks a sound sacrifice brilliant only when the best move is critical', async () => {
   const result = await makeReviewClient(-100).reviewGame([position()]);
 

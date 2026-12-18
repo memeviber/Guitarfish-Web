@@ -1,10 +1,10 @@
 const BOT_PROFILES = {
-  elo800: { depth: 1, mistakeChance: 0.45, candidateCount: 6 },
-  elo1200: { depth: 2, mistakeChance: 0.25, candidateCount: 5 },
-  elo1600: { depth: 3, mistakeChance: 0.1, candidateCount: 4 },
-  elo2000: { depth: 4, mistakeChance: 0.03, candidateCount: 3 },
-  elo2200: { depth: 5, mistakeChance: 0, candidateCount: 0 },
-  boss: { depth: 6, mistakeChance: 0, candidateCount: 0 },
+  elo800: { depth: 4, movetimeMs: 700, mistakeChance: 0.45, candidateCount: 6 },
+  elo1200: { depth: 8, movetimeMs: 1200, mistakeChance: 0.25, candidateCount: 5 },
+  elo1600: { depth: 14, movetimeMs: 1800, mistakeChance: 0, candidateCount: 0 },
+  elo2000: { depth: 16, movetimeMs: 2500, mistakeChance: 0, candidateCount: 0 },
+  elo2200: { depth: 18, movetimeMs: 3500, mistakeChance: 0, candidateCount: 0 },
+  boss: { depth: 20, movetimeMs: 4500, mistakeChance: 0, candidateCount: 0 },
 };
 const TAG_SYMBOLS = { brilliant: '!!', great: '!', best: '★', inaccuracy: '?!', mistake: '?', blunder: '??' };
 const TIERS = [
@@ -92,7 +92,10 @@ export class GuitarfishClient {
 
   async playBot(fen, historyMoves = [], preset = 'elo1600') {
     const profile = BOT_PROFILES[preset] ?? BOT_PROFILES.elo1600;
-    const result = await this.analyze(fen, historyMoves, { depth: profile.depth });
+    const result = await this.analyze(fen, historyMoves, {
+      depth: profile.depth,
+      movetimeMs: profile.movetimeMs,
+    });
     const evaluation = { ...result };
     if (
       profile.mistakeChance > 0
