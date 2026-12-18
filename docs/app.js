@@ -1477,18 +1477,11 @@ function switchMode(mode) {
     clearInterval(state.clocks.timer);
     state.playStarted = false;
     state.gameEnded = false;
-    state.initialFen = START_FEN;
-    state.game = new Chess();
-    state.history = [];
-    state.branches = [];
-    state.viewPly = 0;
+    state.viewPly = state.history.length;
     state.selectedSq = null;
     state.legalDests = [];
     state.liveArrow = null;
     clearBoardMarks();
-    state.reviewResults = [];
-    el('accuracyBox').classList.add('hidden');
-    el('classSummary').classList.add('hidden');
   }
   if (state.mode === 'review' && mode !== 'review') {
     el('liveAnalysisToggle').checked = false;
