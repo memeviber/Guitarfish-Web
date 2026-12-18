@@ -153,7 +153,6 @@
             <button id="cancelReviewBtn" class="btn danger hidden">Stop</button>
             <button id="openImportBtn" class="btn">Paste PGN / FEN</button>
           </div>
-
           <div id="reviewProgressWrap" class="progress-wrap hidden">
             <div class="progress-track"><div id="reviewProgressFill" class="progress-fill"></div></div>
             <span id="reviewProgressText" class="progress-text">0/0</span>
@@ -191,10 +190,10 @@
           <div id="branchPanel" class="branch-panel hidden"></div>
           <div id="moveList" class="move-list"></div>
           <div class="nav-bar">
-            <button id="btnFirst" class="nav-btn" title="Go to game start">|&lt;</button>
-            <button id="btnPrev" class="nav-btn" title="Previous move">&lt;</button>
-            <button id="btnNext" class="nav-btn" title="Next move">&gt;</button>
-            <button id="btnLast" class="nav-btn" title="Go to latest move">&gt;|</button>
+            <button id="btnFirst" class="nav-btn" title="Go to game start" aria-label="Go to game start">&lt;&lt;</button>
+            <button id="btnPrev" class="nav-btn" title="Previous move" aria-label="Previous move">&lt;</button>
+            <button id="btnNext" class="nav-btn" title="Next move" aria-label="Next move">&gt;</button>
+            <button id="btnLast" class="nav-btn" title="Go to latest move" aria-label="Go to latest move">&gt;&gt;</button>
           </div>
         </div>
       </aside>

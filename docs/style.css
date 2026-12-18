@@ -1036,6 +1036,7 @@ textarea {
 }
 
 @media (max-width: 900px) {
+  body { padding-bottom: calc(76px + env(safe-area-inset-bottom)); }
   .app-shell { max-width: 680px; padding: 8px 10px 20px; }
   .workspace { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .board-column { width: 100%; }
@@ -1043,6 +1044,21 @@ textarea {
   .eval-bar { width: 18px; flex-basis: 18px; }
   .move-list { height: clamp(140px, 24vh, 180px); }
   .sidebar { width: 100%; }
+  .nav-bar {
+    position: fixed;
+    z-index: 50;
+    left: 50%;
+    bottom: 0;
+    transform: translateX(-50%);
+    width: min(680px, calc(100vw - 16px));
+    padding: 8px 8px calc(8px + env(safe-area-inset-bottom));
+    background: rgba(33, 31, 28, 0.98);
+    border: 1px solid var(--border);
+    border-bottom: 0;
+    border-radius: 12px 12px 0 0;
+    box-shadow: 0 -6px 20px rgba(0, 0, 0, 0.3);
+  }
+  .nav-btn { min-height: 44px; }
 }
 
 @media (max-width: 560px) {

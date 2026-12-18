@@ -1490,7 +1490,13 @@ function cancelLiveAnalysis({ resetWorker = false, message = 'Live analysis is o
 
   state.wasmReady = false;
   const resetPromise = client.hardReset()
-    .then(() => { state.wasmReady = true; })
+    .then(() => {
+      state.wasmReady = true;
+      if (state.mode === 'play' && state.game.turn() === state.humanSide) {
+        setStatus('Your turn', 'ready');
+        refreshPlayEvaluation();
+      }
+    })
     .catch((error) => {
       state.wasmReady = false;
       console.error('Failed to restart the WASM engine after stopping live analysis:', error);
@@ -1752,8 +1758,10 @@ async function startFullGameReview() {
     return;
   }
 
+  const gameGeneration = state.gameGeneration;
   el('liveAnalysisToggle').checked = false;
   await cancelLiveAnalysis({ resetWorker: true, message: 'Live analysis paused for game review.' });
+  if (gameGeneration !== state.gameGeneration || state.mode !== 'review') return;
   el('startReviewBtn').classList.add('hidden');
   el('cancelReviewBtn').classList.remove('hidden');
   el('reviewProgressWrap').classList.remove('hidden');
@@ -1792,6 +1800,7 @@ async function startFullGameReview() {
 
   try {
     const res = await client.reviewGame(positions, (prog) => {
+      if (gameGeneration !== state.gameGeneration || state.mode !== 'review') return;
       state.activeReviewId = prog.id;
       state.reviewResults[prog.item.index] = prog.item;
       const pct = Math.round((prog.done / prog.total) * 100);
@@ -1801,6 +1810,7 @@ async function startFullGameReview() {
       renderEvalChart();
     });
 
+    if (gameGeneration !== state.gameGeneration || state.mode !== 'review') return;
     if (!res.cancelled) {
       state.reviewResults = res.items;
       el('whiteAccText').textContent = `${res.summary.whiteAccuracy.toFixed(1)}%`;
@@ -1831,12 +1841,39 @@ async function startFullGameReview() {
       showToast('Analysis complete!');
     }
   } catch (err) {
-    showToast('Analysis stopped.');
+    if (gameGeneration === state.gameGeneration) showToast('Analysis stopped.');
   } finally {
-    el('startReviewBtn').classList.remove('hidden');
-    el('cancelReviewBtn').classList.add('hidden');
-    state.activeReviewId = null;
+    if (gameGeneration === state.gameGeneration) {
+      el('startReviewBtn').classList.remove('hidden');
+      el('cancelReviewBtn').classList.add('hidden');
+      state.activeReviewId = null;
+    }
   }
+}
+
+function restartEngineAfterStoppingReview() {
+  state.wasmReady = false;
+  const resetPromise = client.hardReset()
+    .then(() => {
+      state.wasmReady = true;
+      if (state.mode === 'play' && state.game.turn() === state.humanSide) {
+        setStatus('Your turn', 'ready');
+        refreshPlayEvaluation();
+      }
+    })
+    .catch((error) => {
+      state.wasmReady = false;
+      console.error('Failed to restart the WASM engine after stopping game review:', error);
+      setStatus('Engine model failed to load', 'error');
+      showToast('Could not restart the engine. Reload the page to try again.');
+    });
+  const trackedResetPromise = resetPromise.finally(() => {
+    if (state.liveAnalysisResetPromise === trackedResetPromise) {
+      state.liveAnalysisResetPromise = null;
+    }
+  });
+  state.liveAnalysisResetPromise = trackedResetPromise;
+  return trackedResetPromise;
 }
 
 function startNewGame() {
@@ -1858,6 +1895,15 @@ function startNewGame() {
   state.liveArrow = null;
   clearBoardMarks();
   state.reviewResults = [];
+  state.activeReviewId = null;
+  el('liveAnalysisToggle').checked = false;
+  el('engineStats').textContent = 'd0 · 0 kN/s';
+  el('livePvLine').textContent = "Enable live analysis or review the game to see the engine's best line.";
+  el('startReviewBtn').classList.remove('hidden');
+  el('cancelReviewBtn').classList.add('hidden');
+  el('reviewProgressWrap').classList.add('hidden');
+  el('reviewProgressFill').style.width = '0%';
+  el('reviewProgressText').textContent = '0/0';
   el('accuracyBox').classList.add('hidden');
   el('classSummary').classList.add('hidden');
   renderEvalChart();
@@ -1884,6 +1930,7 @@ function startNewGame() {
   }
   updateEvalBar(0);
   renderBoard();
+  updateGameActions();
 
   if (state.mode === 'play' && state.humanSide === 'b') {
     triggerBotMove();
@@ -1894,6 +1941,7 @@ function startNewGame() {
 }
 
 function switchMode(mode) {
+  const startsFreshGame = state.mode === 'review' && mode === 'play';
   if (state.mode !== mode && state.botThinking) {
     state.gameGeneration++;
     state.botThinking = false;
@@ -1909,8 +1957,18 @@ function switchMode(mode) {
     clearBoardMarks();
   }
   if (state.mode === 'review' && mode !== 'review') {
+    state.gameGeneration++;
     el('liveAnalysisToggle').checked = false;
-    cancelLiveAnalysis({ resetWorker: true, message: 'Live analysis stopped.' });
+    const fullReviewRunning = !el('cancelReviewBtn').classList.contains('hidden');
+    if (fullReviewRunning) {
+      el('startReviewBtn').classList.remove('hidden');
+      el('cancelReviewBtn').classList.add('hidden');
+      el('reviewProgressWrap').classList.add('hidden');
+      state.activeReviewId = null;
+      restartEngineAfterStoppingReview();
+    } else {
+      cancelLiveAnalysis({ resetWorker: true, message: 'Live analysis stopped.' });
+    }
   }
   state.mode = mode;
   el('modePlayBtn').classList.toggle('active', mode === 'play');
@@ -1918,6 +1976,11 @@ function switchMode(mode) {
   el('playControls').classList.toggle('hidden', mode !== 'play');
   el('reviewControls').classList.toggle('hidden', mode !== 'review');
   renderBoard();
+
+  if (startsFreshGame) {
+    startNewGame();
+    return;
+  }
 
   if (mode === 'review') {
     setStatus(state.wasmReady ? 'Analysis mode' : 'Demo mode', state.wasmReady ? 'ready' : 'demo');
