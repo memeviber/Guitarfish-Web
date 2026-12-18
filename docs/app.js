@@ -105,6 +105,8 @@ const state = {
   history: [], // verbose move objects from initialFen
   branches: [],
   activeBranch: null,
+  branchRoot: null,
+  activeBranchNode: null,
   viewPly: 0, // 0..history.length
   flipped: false,
   humanSide: 'w',
@@ -232,66 +234,214 @@ function branchKey(moves) {
   return moves.map(moveKey).join(',');
 }
 
-function saveCurrentBranchContinuation(parentPly) {
-  const continuation = state.history.slice(parentPly);
-  if (continuation.length === 0) return null;
-  const key = branchKey(continuation);
-  const prefixMoves = state.history.slice(0, parentPly).map((move) => ({ ...move }));
-  const prefixKey = branchKey(prefixMoves);
-  let parent = state.branches.find((branch) =>
-    branch.parentPly === parentPly && branchKey(branch.prefixMoves) === prefixKey);
-  if (!parent) {
-    parent = { parentPly, prefixMoves, variants: [] };
-    state.branches.push(parent);
-  }
-  let variant = parent.variants.find((item) => branchKey(item.moves) === key);
-  if (!variant) {
-    variant = {
-      parentPly,
-      prefixMoves,
-      moves: continuation.map((move) => ({ ...move })),
-    };
-    parent.variants.push(variant);
-  }
-  variant.parentPly = parentPly;
-  return variant;
+function createBranchNode(move = null, parent = null) {
+  return {
+    move: move ? {
+      from: move.from,
+      to: move.to,
+      promotion: move.promotion,
+      san: move.san,
+    } : null,
+    parent,
+    children: [],
+  };
 }
 
-function rebuildActiveGame() {
-  state.game = new Chess(state.initialFen);
-  for (const move of state.history) {
-    state.game.move({ from: move.from, to: move.to, promotion: move.promotion });
+function getBranchPathNodes(node) {
+  const path = [];
+  for (let curr = node; curr; curr = curr.parent) {
+    path.push(curr);
   }
-  state.viewPly = state.history.length;
+  return path.reverse();
+}
+
+function collectPrimaryChain(startNode) {
+  const moves = [];
+  let curr = startNode;
+  while (curr) {
+    moves.push(curr.move);
+    if (curr.children.length === 0) break;
+    curr = curr.children[0];
+  }
+  return { moves, endNode: curr };
+}
+
+function buildGameFromMoves(moves) {
+  const game = new Chess(state.initialFen);
+  for (const move of moves) {
+    game.move({ from: move.from, to: move.to, promotion: move.promotion });
+  }
+  return game;
+}
+
+function resetBranches(moves = []) {
+  const root = createBranchNode();
+  let curr = root;
+  for (const move of moves) {
+    const node = createBranchNode(move, curr);
+    curr.children.push(node);
+    curr = node;
+  }
+  state.branchRoot = root;
+  state.activeBranchNode = curr;
+  state.branches = [];
+  state.activeBranch = null;
+}
+
+function ensureBranchTree() {
+  const activePath = state.activeBranchNode
+    ? getBranchPathNodes(state.activeBranchNode)
+    : [];
+  if (!state.branchRoot || activePath[0] !== state.branchRoot) {
+    resetBranches(state.history);
+  }
+}
+
+function syncBranches() {
+  ensureBranchTree();
+  const activePath = getBranchPathNodes(state.activeBranchNode);
+  const branches = [];
+  let activeBranch = null;
+
+  const ensureParent = (parentPly, prefixMoves) => {
+    const prefixKey = branchKey(prefixMoves);
+    let parent = branches.find((item) =>
+      item.parentPly === parentPly && branchKey(item.prefixMoves) === prefixKey);
+    if (!parent) {
+      parent = { parentPly, prefixMoves: prefixMoves.slice(), variants: [] };
+      branches.push(parent);
+    }
+    return parent;
+  };
+
+  const emitOffPath = (startNode, parentPly, prefixMoves) => {
+    const parent = ensureParent(parentPly, prefixMoves);
+    const { moves, endNode } = collectPrimaryChain(startNode);
+    parent.variants.push({ moves, endNode });
+
+    let curr = startNode;
+    let ply = parentPly + 1;
+    const chainPrefix = prefixMoves.slice();
+    while (curr) {
+      chainPrefix.push(curr.move);
+      for (let i = 1; i < curr.children.length; i++) {
+        emitOffPath(curr.children[i], ply, chainPrefix);
+      }
+      if (curr.children.length === 0) break;
+      curr = curr.children[0];
+      ply++;
+    }
+  };
+
+  let deepestForkPly = -1;
+  for (let ply = 0; ply < activePath.length; ply++) {
+    const node = activePath[ply];
+    const hasFork = ply === activePath.length - 1
+      ? node.children.length > 0
+      : node.children.length > 1;
+    if (hasFork) deepestForkPly = ply;
+  }
+
+  const prefixMoves = [];
+  for (let ply = 0; ply < activePath.length; ply++) {
+    const node = activePath[ply];
+    const nextActive = activePath[ply + 1] || null;
+
+    if (!nextActive) {
+      for (const child of node.children) {
+        emitOffPath(child, ply, prefixMoves);
+      }
+      break;
+    }
+
+    if (node.children.length > 1) {
+      for (const child of node.children) {
+        if (child === nextActive) {
+          if (ply === deepestForkPly) {
+            const parent = ensureParent(ply, prefixMoves);
+            const moves = activePath.slice(ply + 1).map((pathNode) => pathNode.move);
+            const variant = { moves, endNode: state.activeBranchNode };
+            parent.variants.push(variant);
+            activeBranch = variant;
+          }
+        } else {
+          emitOffPath(child, ply, prefixMoves);
+        }
+      }
+    }
+    prefixMoves.push(nextActive.move);
+  }
+
+  state.branches = branches;
+  state.activeBranch = activeBranch;
+}
+
+function undoActiveBranch(steps) {
+  ensureBranchTree();
+  let node = state.activeBranchNode;
+  for (let i = 0; i < steps && node && node.parent; i++) {
+    const parent = node.parent;
+    if (node.children.length === 0) {
+      const index = parent.children.indexOf(node);
+      if (index >= 0) parent.children.splice(index, 1);
+    }
+    node = parent;
+  }
+  state.activeBranchNode = node || state.branchRoot;
+  syncBranches();
 }
 
 function switchBranch(parent, variantIndex, targetPly = null) {
-  if (!parent?.variants[variantIndex]) return;
+  ensureBranchTree();
+  const variant = parent?.variants[variantIndex];
+  if (!variant?.endNode) {
+    console.error('Cannot open branch: the selected variation is missing.');
+    showToast('Could not open branch. Please try again.');
+    return;
+  }
 
-  saveCurrentBranchContinuation(parent.parentPly);
-  const variant = parent.variants[variantIndex];
-  variant.parentPly = parent.parentPly;
-  state.activeBranch = variant;
-  const prefixMoves = variant.prefixMoves
-    ? variant.prefixMoves.map((move) => ({ ...move }))
-    : state.history.slice(0, parent.parentPly).map((move) => ({ ...move }));
-  state.history = [
-    ...prefixMoves,
-    ...variant.moves.map((move) => ({ ...move })),
-  ];
-  rebuildActiveGame();
-  state.reviewResults = [];
+  const path = getBranchPathNodes(variant.endNode);
+  if (path[0] !== state.branchRoot) {
+    console.error('Refusing to switch to a branch outside the current branch tree.');
+    showToast('Could not open branch. Please try again.');
+    return;
+  }
+  const moves = path.slice(1).map((node) => node.move);
+  let nextGame;
+  try {
+    nextGame = buildGameFromMoves(moves);
+  } catch (error) {
+    console.error('Failed to switch branch:', error);
+    showToast('Could not open branch. Check the console for details.');
+    return;
+  }
+
+  if (state.botThinking) {
+    state.gameGeneration++;
+    state.botThinking = false;
+  }
+  const lineChanged = variant.endNode !== state.activeBranchNode;
+  state.activeBranchNode = variant.endNode;
+  state.game = nextGame;
+  state.history = nextGame.history({ verbose: true });
+  if (lineChanged) {
+    state.reviewResults = [];
+    renderEvalChart();
+  }
+  syncBranches();
+  state.gameEnded = state.mode === 'play' ? state.game.isGameOver() : false;
   state.selectedSq = null;
   state.legalDests = [];
   state.liveArrow = null;
   clearBoardMarks();
   el('branchPanel').classList.add('hidden');
-  state.viewPly = targetPly
-    ? Math.max(0, Math.min(state.history.length, targetPly))
-    : state.history.length;
+  state.viewPly = targetPly === null || targetPly === undefined
+    ? state.history.length
+    : Math.max(0, Math.min(state.history.length, targetPly));
   renderBoard();
   if (state.mode === 'play' && !state.game.isGameOver()) refreshPlayEvaluation();
   if (state.mode === 'review' && el('liveAnalysisToggle').checked) runLiveAnalysis();
+  if (state.mode === 'review' && lineChanged && !el('liveAnalysisToggle').checked) restoreReviewedEvaluation();
   showToast('Branch opened');
 }
 
@@ -851,22 +1001,27 @@ function checkGameStatus() {
 
 function commitMove(moveObj) {
   if (state.gameEnded) return false;
-  const branchToUpdate = state.activeBranch
-    && state.viewPly > state.activeBranch.parentPly
-    ? state.activeBranch
-    : null;
-  // Keep the current continuation as a named branch, then continue from the viewed position.
-  if (state.viewPly < state.history.length) {
-    saveCurrentBranchContinuation(state.viewPly);
-    if (!branchToUpdate) state.activeBranch = null;
-    state.history = state.history.slice(0, state.viewPly);
-    state.game = getBoardAtPly(state.viewPly);
-    state.reviewResults = [];
+  ensureBranchTree();
+  const ply = state.mode === 'play' ? state.history.length : state.viewPly;
+  const atEnd = ply === state.history.length;
+  let targetGame;
+  let moved;
+  let prevTurn;
+  try {
+    targetGame = atEnd ? state.game : buildGameFromMoves(state.history.slice(0, ply));
+    prevTurn = targetGame.turn();
+    moved = targetGame.move(moveObj);
+  } catch (error) {
+    console.error('Failed to apply a move to the current position:', error);
+    showToast('Could not play that move. Check the console for details.');
+    return false;
+  }
+  if (!moved) {
+    console.error('Could not apply move: chess.js returned no move.', moveObj);
+    showToast('Could not play that move. Please try again.');
+    return false;
   }
 
-  const prevTurn = state.game.turn();
-  const moved = state.game.move(moveObj);
-  if (!moved) return false;
   if (state.mode === 'play') state.playStarted = true;
 
   if (state.clocks.enabled && state.mode === 'play') {
@@ -874,33 +1029,67 @@ function commitMove(moveObj) {
     else state.clocks.bMs += state.clocks.incMs;
   }
 
-  state.history = state.game.history({ verbose: true });
-  state.viewPly = state.history.length;
-  if (branchToUpdate) {
-    branchToUpdate.prefixMoves = state.history
-      .slice(0, branchToUpdate.parentPly)
-      .map((move) => ({ ...move }));
-    branchToUpdate.moves = state.history
-      .slice(branchToUpdate.parentPly)
-      .map((move) => ({ ...move }));
+  const key = moveKey(moved);
+  if (state.mode === 'review' && !atEnd && key === moveKey(state.history[ply])) {
+    playSound(moved.captured ? 'capture' : 'move');
+    jumpToPly(ply + 1);
+    return true;
   }
+
+  const activePath = getBranchPathNodes(state.activeBranchNode);
+  const parentNode = activePath[ply] || state.branchRoot;
+  const existingChild = parentNode.children.find((child) => moveKey(child.move) === key);
+
+  if (existingChild && state.mode === 'review') {
+    const { endNode } = collectPrimaryChain(existingChild);
+    const moves = getBranchPathNodes(endNode).slice(1).map((node) => node.move);
+    let nextGame;
+    try {
+      nextGame = buildGameFromMoves(moves);
+    } catch (error) {
+      console.error('Failed to replay an existing variation:', error);
+      showToast('Could not open that variation. Check the console for details.');
+      return false;
+    }
+    state.activeBranchNode = endNode;
+    state.game = nextGame;
+    state.history = nextGame.history({ verbose: true });
+    state.viewPly = ply + 1;
+    state.reviewResults = [];
+    renderEvalChart();
+  } else {
+    const nextNode = existingChild || createBranchNode(moved, parentNode);
+    if (!existingChild) parentNode.children.push(nextNode);
+    state.activeBranchNode = nextNode;
+    state.game = targetGame;
+    state.history = state.game.history({ verbose: true });
+    state.viewPly = state.history.length;
+    if (!atEnd || state.reviewResults.length > state.history.length) {
+      state.reviewResults = [];
+      renderEvalChart();
+    }
+  }
+  syncBranches();
+
   state.selectedSq = null;
   state.legalDests = [];
   state.liveArrow = null;
   clearBoardMarks();
 
-  if (moved.captured) playSound('capture');
-  else playSound('move');
+  playSound(moved.captured ? 'capture' : 'move');
 
   renderBoard();
-  checkGameStatus();
-
+  if (state.mode === 'play') {
+    checkGameStatus();
+  }
   if (state.mode === 'play' && !state.game.isGameOver()) {
     refreshPlayEvaluation();
   }
 
   if (state.mode === 'review' && el('liveAnalysisToggle').checked) {
     runLiveAnalysis();
+  } else if (state.mode === 'review') {
+    restoreReviewedEvaluation();
   }
   return true;
 }
@@ -1662,8 +1851,7 @@ function startNewGame() {
   state.initialFen = START_FEN;
   state.game = new Chess();
   state.history = [];
-  state.branches = [];
-  state.activeBranch = null;
+  resetBranches();
   state.viewPly = 0;
   state.selectedSq = null;
   state.legalDests = [];
@@ -1794,7 +1982,9 @@ function bindEvents() {
     if (steps === 0) return;
     for (let i = 0; i < steps; i++) state.game.undo();
     state.history = state.game.history({ verbose: true });
+    undoActiveBranch(steps);
     state.viewPly = state.history.length;
+    state.reviewResults = [];
     state.selectedSq = null;
     state.legalDests = [];
     clearBoardMarks();
@@ -1878,8 +2068,7 @@ function bindEvents() {
     state.gameEnded = testGame.isGameOver();
     state.game = testGame;
     state.history = testGame.history({ verbose: true });
-    state.branches = [];
-    state.activeBranch = null;
+    resetBranches(state.history);
     state.viewPly = state.history.length;
     state.reviewResults = [];
     state.liveArrow = null;
@@ -1894,6 +2083,7 @@ function bindEvents() {
   };
 }
 
+resetBranches();
 setupBoardPointer();
 bindEvents();
 renderBoard();
