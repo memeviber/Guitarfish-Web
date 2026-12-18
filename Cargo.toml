@@ -1,0 +1,25 @@
+[package]
+name = "guitarfish-rust"
+version = "0.5.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Guitarfish native UCI chess engine with independent Rust search and V9 NNUE evaluation"
+
+[[bin]]
+name = "guitarfish"
+path = "src/main.rs"
+
+[dependencies]
+cozy-chess = "=0.3.4"
+
+[features]
+default = []
+pext = ["cozy-chess/pext"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+overflow-checks = false
