@@ -1465,7 +1465,8 @@ function navigateToPlyWithSound(ply) {
   const targetPly = Math.max(0, Math.min(state.history.length, ply));
   if (targetPly === state.viewPly) return;
   jumpToPly(targetPly);
-  playSound('move');
+  const move = targetPly > 0 ? state.history[targetPly - 1] : null;
+  playSound(move?.captured ? 'capture' : 'move');
 }
 
 function liveRequestIsCurrent(request) {
