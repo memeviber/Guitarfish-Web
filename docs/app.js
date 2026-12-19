@@ -1581,7 +1581,7 @@ async function startLiveAnalysis(request) {
   el('livePvLine').textContent = 'Analyzing the current position...';
 
   try {
-    const result = await client.analyze(request.fen, request.historyMoves, { movetimeMs: 1500 }, (info) => {
+    const result = await client.analyze(request.fen, request.historyMoves, { depth: 20, movetimeMs: 2500 }, (info) => {
       if (!liveRequestIsCurrent(request)) return;
       const bestMove = getValidBestMove(request.board, info.bestMove);
       if (!bestMove) {
@@ -1819,13 +1819,17 @@ async function startFullGameReview() {
   const g = new Chess(state.initialFen);
   const isStart = state.initialFen === START_FEN;
   const uci = state.history.map((move) => move.from + move.to + (move.promotion || ''));
+  const pieceVal = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 100 };
   const positions = state.history.map((move, i) => {
     const inCheck = g.isCheck();
     const forced = g.moves().length <= 1;
-    const freeCapture = move.captured
-      && move.captured !== 'p'
-      && g.attackers(move.to, move.color).length
-      > g.attackers(move.to, move.color === 'w' ? 'b' : 'w').length;
+    const oppAttackers = move.captured && move.captured !== 'p'
+      ? g.attackers(move.to, move.color === 'w' ? 'b' : 'w').length
+      : -1;
+    const freeCapture = oppAttackers === 0
+      || (oppAttackers > 0
+        && pieceVal[move.piece] <= pieceVal[move.captured]
+        && g.attackers(move.to, move.color).length > oppAttackers);
     g.move(move.san);
     const checkmateAfter = g.isCheckmate();
     return {
