@@ -157,9 +157,9 @@ applyTheme(localStorage.getItem('guitarfish-board-theme'));
 client.readyPromise
   .then(() => {
     state.wasmReady = true;
-    setStatus('WASM ready', 'ready');
+    setStatus(state.mode === 'play' && !state.playStarted ? 'Ready for a new game' : 'WASM ready', 'ready');
     if (state.mode === 'review' && el('liveAnalysisToggle').checked) runLiveAnalysis();
-    if (state.mode === 'play' && state.game.turn() !== state.humanSide && !state.game.isGameOver()) {
+    if (state.mode === 'play' && state.playStarted && state.game.turn() !== state.humanSide && !state.game.isGameOver()) {
       triggerBotMove();
     }
   })
@@ -1176,7 +1176,7 @@ function computeBotDelayMs(game, presetKey) {
 }
 
 async function triggerBotMove() {
-  if (state.botThinking || state.gameEnded || state.game.isGameOver() || state.mode !== 'play') return;
+  if (!state.playStarted || state.botThinking || state.gameEnded || state.game.isGameOver() || state.mode !== 'play') return;
   if (state.game.turn() === state.humanSide) return;
 
   const generation = state.gameGeneration;
@@ -1189,6 +1189,7 @@ async function triggerBotMove() {
     if (
       generation !== state.gameGeneration
       || state.mode !== 'play'
+      || !state.playStarted
       || state.gameEnded
       || state.game.isGameOver()
     ) return;
@@ -1265,6 +1266,7 @@ function askPromotion(color) {
 }
 
 async function tryUserMove(from, to) {
+  if (state.mode === 'play' && !state.playStarted) return;
   if (state.botThinking || (state.mode === 'play' && state.gameEnded)) return;
   if (state.mode === 'play' && state.game.turn() !== state.humanSide) return;
 
@@ -1278,7 +1280,7 @@ async function tryUserMove(from, to) {
     promotion = await askPromotion(viewGame.turn());
   }
 
-  if (generation !== state.gameGeneration || (state.mode === 'play' && state.gameEnded)) return;
+  if (generation !== state.gameGeneration || (state.mode === 'play' && (!state.playStarted || state.gameEnded))) return;
   if (commitMove({ from, to, promotion }) && state.mode === 'play' && !state.game.isGameOver()) {
     triggerBotMove();
   }
@@ -1322,7 +1324,7 @@ function setupBoardPointer() {
       clearBoardMarks();
       renderOverlay();
     }
-    if (state.mode === 'play' && state.gameEnded) return;
+    if (state.mode === 'play' && (!state.playStarted || state.gameEnded)) return;
 
     if (state.selectedSq && state.legalDests.includes(sq)) {
       tapMoveTarget = sq;
@@ -1538,7 +1540,7 @@ function cancelLiveAnalysis({ resetWorker = false, message = 'Live analysis is o
   const resetPromise = client.hardReset()
     .then(() => {
       state.wasmReady = true;
-      if (state.mode === 'play' && state.game.turn() === state.humanSide) {
+      if (state.mode === 'play' && state.playStarted && state.game.turn() === state.humanSide) {
         setStatus('Your turn', 'ready');
         refreshPlayEvaluation();
       }
@@ -1902,7 +1904,7 @@ function restartEngineAfterStoppingReview() {
   const resetPromise = client.hardReset()
     .then(() => {
       state.wasmReady = true;
-      if (state.mode === 'play' && state.game.turn() === state.humanSide) {
+      if (state.mode === 'play' && state.playStarted && state.game.turn() === state.humanSide) {
         setStatus('Your turn', 'ready');
         refreshPlayEvaluation();
       }
@@ -1987,7 +1989,6 @@ function startNewGame() {
 }
 
 function switchMode(mode) {
-  const startsFreshGame = state.mode === 'review' && mode === 'play';
   if (state.mode !== mode && state.botThinking) {
     state.gameGeneration++;
     state.botThinking = false;
@@ -2021,15 +2022,14 @@ function switchMode(mode) {
   el('modeReviewBtn').classList.toggle('active', mode === 'review');
   el('playControls').classList.toggle('hidden', mode !== 'play');
   el('reviewControls').classList.toggle('hidden', mode !== 'review');
-  renderBoard();
 
-  if (startsFreshGame) {
-    startNewGame();
-    return;
-  }
+  renderBoard();
 
   if (mode === 'review') {
     setStatus(state.wasmReady ? 'Analysis mode' : 'Demo mode', state.wasmReady ? 'ready' : 'demo');
+  } else if (!state.playStarted) {
+    setStatus('Ready for a new game', 'ready');
+    updateGameActions();
   } else if (!state.gameEnded && !state.game.isGameOver()) {
     if (state.botThinking) {
       setStatus('Bot is thinking...', 'thinking');
@@ -2060,11 +2060,11 @@ function bindEvents() {
     try {
       await client.hardReset(model);
       state.wasmReady = true;
-      setStatus('WASM ready', 'ready');
+      setStatus(state.mode === 'play' && !state.playStarted ? 'Ready for a new game' : 'WASM ready', 'ready');
       if (state.mode === 'review' && el('liveAnalysisToggle').checked) runLiveAnalysis();
-      if (state.mode === 'play' && state.game.turn() !== state.humanSide && !state.game.isGameOver()) {
+      if (state.mode === 'play' && state.playStarted && state.game.turn() !== state.humanSide && !state.game.isGameOver()) {
         triggerBotMove();
-      } else if (state.mode === 'play') {
+      } else if (state.mode === 'play' && state.playStarted) {
         refreshPlayEvaluation();
       }
     } catch (error) {
@@ -2077,6 +2077,11 @@ function bindEvents() {
     }
   };
   el('newGameBtn').onclick = startNewGame;
+  el('sideSelect').onchange = (event) => {
+    if (event.target.value === 'random') return;
+    state.flipped = event.target.value === 'b';
+    renderBoard();
+  };
   el('flipBtn').onclick = () => { state.flipped = !state.flipped; renderBoard(); };
   el('themeSelect').onchange = (e) => applyTheme(e.target.value);
   el('soundToggle').onclick = (e) => {
