@@ -1289,6 +1289,15 @@ async function tryUserMove(from, to) {
 // Support drag-and-drop and tap-to-move on mouse and touch devices.
 function setupBoardPointer() {
   const board = el('board');
+  const stopBoardTouchDefault = (e) => {
+    if (e.cancelable) e.preventDefault();
+  };
+  board.addEventListener('touchstart', stopBoardTouchDefault, { passive: false });
+  board.addEventListener('touchmove', stopBoardTouchDefault, { passive: false });
+  board.addEventListener('touchend', (e) => {
+    stopBoardTouchDefault(e);
+    unlockMoveSounds();
+  }, { passive: false });
   let dragFrom = null;
   let startX = 0;
   let startY = 0;
