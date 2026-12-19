@@ -1,10 +1,35 @@
 const BOT_PROFILES = {
-  elo800: { depth: 4, movetimeMs: 700, mistakeChance: 0.45, candidateCount: 6 },
-  elo1200: { depth: 8, movetimeMs: 1200, mistakeChance: 0.25, candidateCount: 5 },
-  elo1600: { depth: 14, movetimeMs: 1800, mistakeChance: 0, candidateCount: 0 },
-  elo2000: { depth: 16, movetimeMs: 2500, mistakeChance: 0, candidateCount: 0 },
-  elo2200: { depth: 18, movetimeMs: 3500, mistakeChance: 0, candidateCount: 0 },
-  boss: { depth: 20, movetimeMs: 4500, mistakeChance: 0, candidateCount: 0 },
+  elo800: {
+    depth: 2, nodes: 400, movetimeMs: 500,
+    mistakeChance: 0.8, rankedCount: 2, randomCount: 4,
+    altDepth: 2, altNodes: 250, blunderDepth: 1, blunderNodes: 150,
+    temperature: 220, maxCpLoss: 600,
+  },
+  elo1200: {
+    depth: 3, nodes: 1400, movetimeMs: 800,
+    mistakeChance: 0.7, rankedCount: 3, randomCount: 5,
+    altDepth: 3, altNodes: 700, blunderDepth: 2, blunderNodes: 350,
+    temperature: 120, maxCpLoss: 320,
+  },
+  elo1600: {
+    depth: 5, nodes: 6000, movetimeMs: 1200,
+    mistakeChance: 0.6, rankedCount: 3, randomCount: 6,
+    altDepth: 4, altNodes: 2500, blunderDepth: 3, blunderNodes: 900,
+    temperature: 65, maxCpLoss: 160,
+  },
+  elo2000: {
+    depth: 7, nodes: 22000, movetimeMs: 1800,
+    mistakeChance: 0.5, rankedCount: 3, randomCount: 0,
+    altDepth: 5, altNodes: 6000, blunderDepth: 0, blunderNodes: 0,
+    temperature: 32, maxCpLoss: 75,
+  },
+  elo2200: {
+    depth: 9, nodes: 60000, movetimeMs: 2500,
+    mistakeChance: 0.35, rankedCount: 2, randomCount: 0,
+    altDepth: 6, altNodes: 12000, blunderDepth: 0, blunderNodes: 0,
+    temperature: 20, maxCpLoss: 45,
+  },
+  boss: { depth: 20, movetimeMs: 4500, mistakeChance: 0 },
 };
 const TAG_SYMBOLS = { brilliant: '!!', great: '!', best: '★', inaccuracy: '?!', mistake: '?', blunder: '??' };
 const TIERS = [
@@ -12,8 +37,9 @@ const TIERS = [
   [0.12, 150, 'inaccuracy'],
   [0.22, 300, 'mistake'],
 ];
-const REVIEW_SEARCH_OPTIONS = { depth: 12, nodes: 500_000 };
+const REVIEW_SEARCH_OPTIONS = { depth: 20, nodes: 1_000_000, movetimeMs: 1200 };
 const BRILLIANT_MAX_CP_LOSS = 50;
+const BRILLIANT_MIN_CP = -50;
 const BRILLIANT_MIN_CRITICAL_LOSS = 0.1;
 const BRILLIANT_ALREADY_WINNING_CP = 700;
 
@@ -92,25 +118,62 @@ export class GuitarfishClient {
 
   async playBot(fen, historyMoves = [], preset = 'elo1600') {
     const profile = BOT_PROFILES[preset] ?? BOT_PROFILES.elo1600;
-    const result = await this.analyze(fen, historyMoves, {
-      depth: profile.depth,
-      movetimeMs: profile.movetimeMs,
-    });
+    const searchOptions = { depth: profile.depth, movetimeMs: profile.movetimeMs };
+    if (profile.nodes) searchOptions.nodes = profile.nodes;
+    const result = await this.analyze(fen, historyMoves, searchOptions);
     const evaluation = { ...result };
+
     if (
       profile.mistakeChance > 0
+      && result.bestMove
+      && Number.isFinite(result.scoreValue)
       && !(result.scoreType === 'mate' && result.scoreValue > 0)
       && Math.random() < profile.mistakeChance
     ) {
-      const alternatives = (await this.legalMoves(fen)).filter((move) => move !== result.bestMove);
-      const candidates = [];
-      while (candidates.length < profile.candidateCount && alternatives.length) {
-        const index = Math.floor(Math.random() * alternatives.length);
-        candidates.push(alternatives.splice(index, 1)[0]);
+      const bestCp = toCentipawns(result);
+      const pool = [{ move: result.bestMove, cp: bestCp }];
+      const seen = new Set([result.bestMove]);
+      let remaining = (await this.legalMoves(fen)).filter((move) => !seen.has(move));
+
+      for (let i = 0; i < profile.rankedCount && remaining.length; i++) {
+        const alt = await this.analyze(fen, historyMoves, {
+          depth: profile.altDepth,
+          nodes: profile.altNodes,
+          rootMoves: remaining,
+        });
+        if (!alt?.bestMove || seen.has(alt.bestMove) || !Number.isFinite(alt.scoreValue)) break;
+        seen.add(alt.bestMove);
+        pool.push({ move: alt.bestMove, cp: toCentipawns(alt) });
+        remaining = remaining.filter((move) => move !== alt.bestMove);
       }
-      if (candidates.length) {
-        const weaker = await this.analyze(fen, historyMoves, { depth: 1, rootMoves: candidates });
-        if (weaker.bestMove) result.bestMove = weaker.bestMove;
+
+      if (profile.randomCount > 0 && remaining.length) {
+        const sample = [];
+        const rest = remaining.slice();
+        while (sample.length < profile.randomCount && rest.length) {
+          const index = Math.floor(Math.random() * rest.length);
+          sample.push(rest.splice(index, 1)[0]);
+        }
+        const weaker = await this.analyze(fen, historyMoves, {
+          depth: profile.blunderDepth,
+          nodes: profile.blunderNodes,
+          rootMoves: sample,
+        });
+        if (weaker?.bestMove && !seen.has(weaker.bestMove) && Number.isFinite(weaker.scoreValue)) {
+          pool.push({ move: weaker.bestMove, cp: toCentipawns(weaker) });
+        }
+      }
+
+      const eligible = pool.filter(({ cp }) => Math.max(0, bestCp - cp) <= profile.maxCpLoss);
+      const candidates = eligible.length ? eligible : [pool[0]];
+      const weights = candidates.map(({ cp }) => Math.exp(-Math.max(0, bestCp - cp) / profile.temperature));
+      let roll = Math.random() * weights.reduce((sum, w) => sum + w, 0);
+      for (let i = 0; i < candidates.length; i++) {
+        roll -= weights[i];
+        if (roll <= 0 || i === candidates.length - 1) {
+          result.bestMove = candidates[i].move;
+          break;
+        }
       }
     }
     return { ...result, eval: evaluation };
@@ -135,8 +198,23 @@ export class GuitarfishClient {
       const bestCp = toCentipawns(best);
       const bestEp = expectedPoints(best);
       let played = { cp: bestCp, type: best.scoreType, value: best.scoreValue, ep: bestEp };
-      const brilliantCandidate = p.playedMove === best.bestMove
-        && !p.checkmateAfter
+
+      if (p.checkmateAfter) {
+        played = { cp: 30000, type: 'mate', value: 0, ep: 1 };
+      } else if (p.drawAfter) {
+        played = { cp: 0, type: 'cp', value: 0, ep: 0.5 };
+      } else if (p.playedMove !== best.bestMove) {
+        next = await search(p.afterFen, p.afterHistoryMoves);
+        played = { cp: -toCentipawns(next), type: next.scoreType, value: -next.scoreValue, ep: expectedPoints(next, -1) };
+      }
+
+      const rawLoss = Math.max(0, bestEp - played.ep);
+      const rawCpLoss = Math.max(0, bestCp - played.cp);
+      const isTopMove = p.playedMove === best.bestMove;
+      const loss = isTopMove ? 0 : rawLoss;
+      const cpLoss = isTopMove ? 0 : rawCpLoss;
+
+      const brilliantCandidate = !p.checkmateAfter
         && !p.drawAfter
         && !p.forced
         && !p.inCheck
@@ -144,24 +222,27 @@ export class GuitarfishClient {
         && !p.freeCapture
         && !(best.scoreType === 'mate' && best.scoreValue > 0)
         && bestCp < BRILLIANT_ALREADY_WINNING_CP
-        && bestCp >= 0;
+        && bestCp >= BRILLIANT_MIN_CP
+        && (isTopMove || (rawLoss < 0.03 && rawCpLoss <= BRILLIANT_MAX_CP_LOSS));
       const pieceSacrifice = brilliantCandidate
         && (await this.evalSacrifice(p.fen, p.playedMove)).isPieceSacrifice;
 
-      if (p.checkmateAfter) {
-        played = { cp: 30000, type: 'mate', value: 0, ep: 1 };
-      } else if (p.drawAfter) {
-        played = { cp: 0, type: 'cp', value: 0, ep: 0.5 };
-      } else if (p.playedMove !== best.bestMove || pieceSacrifice) {
+      if (pieceSacrifice && isTopMove && !p.checkmateAfter && !p.drawAfter) {
         next = await search(p.afterFen, p.afterHistoryMoves);
         played = { cp: -toCentipawns(next), type: next.scoreType, value: -next.scoreValue, ep: expectedPoints(next, -1) };
       }
 
-      const loss = Math.max(0, bestEp - played.ep);
-      const cpLoss = Math.max(0, bestCp - played.cp);
+      const verifyLoss = Math.max(0, bestEp - played.ep);
+      const verifyCpLoss = Math.max(0, bestCp - played.cp);
+      const verifyWinningMate = played.type === 'mate' && played.value > 0;
       let criticalLoss = 0;
-      if (pieceSacrifice && played.cp >= 0 && !(played.type === 'mate' && played.value > 0)) {
-        const alternatives = (await this.legalMoves(p.fen)).filter((move) => move !== best.bestMove);
+      if (
+        pieceSacrifice
+        && verifyLoss < 0.03
+        && verifyCpLoss <= BRILLIANT_MAX_CP_LOSS
+        && (verifyWinningMate || played.cp >= BRILLIANT_MIN_CP)
+      ) {
+        const alternatives = (await this.legalMoves(p.fen)).filter((move) => move !== p.playedMove);
         if (alternatives.length) {
           const second = await search(p.fen, p.historyMoves, {
             ...REVIEW_SEARCH_OPTIONS,
@@ -170,18 +251,22 @@ export class GuitarfishClient {
           const secondIsWinning = second.scoreType === 'mate'
             ? second.scoreValue > 0
             : second.scoreValue >= BRILLIANT_ALREADY_WINNING_CP;
-          if (!secondIsWinning) criticalLoss = Math.max(0, bestEp - expectedPoints(second));
+          if (!secondIsWinning) {
+            const refEp = isTopMove ? bestEp : played.ep;
+            criticalLoss = Math.max(0, refEp - expectedPoints(second));
+          }
         }
       }
       const brilliant = pieceSacrifice
-        && loss < 0.01
-        && cpLoss <= BRILLIANT_MAX_CP_LOSS
+        && verifyLoss < 0.03
+        && verifyCpLoss <= BRILLIANT_MAX_CP_LOSS
+        && (verifyWinningMate || played.cp >= BRILLIANT_MIN_CP)
         && criticalLoss >= BRILLIANT_MIN_CRITICAL_LOSS;
       const great = !brilliant
         && loss < 0.01
         && cpLoss <= 20
         && isGameChangingMove(items[index - 1]?.beforeWhiteCp, p.turn, played.ep);
-      const tag = classifyMove(loss, cpLoss, p.playedMove === best.bestMove, brilliant, great);
+      const tag = classifyMove(loss, cpLoss, isTopMove, brilliant, great);
       acc[p.turn].push(moveAccuracy(loss));
 
       const item = {
