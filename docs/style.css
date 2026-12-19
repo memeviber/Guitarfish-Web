@@ -24,6 +24,7 @@
 html {
   scrollbar-color: var(--scrollbar-thumb) var(--surface);
   scrollbar-width: thin;
+  touch-action: manipulation;
 }
 
 *::-webkit-scrollbar { width: 10px; height: 10px; }

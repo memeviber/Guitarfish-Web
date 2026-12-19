@@ -120,7 +120,8 @@ const state = {
   boardMarks: { squares: [], arrows: [] },
   reviewResults: [], // indexed by ply (0..history.length-1)
   moveSounds: null,
-  moveSoundsUnlocked: false,
+  moveSoundsUnlocked: new WeakSet(),
+  moveSoundsUnlocking: new WeakMap(),
   activeReviewId: null,
   liveAnalysisGeneration: 0,
   liveAnalysisTask: null,
@@ -186,40 +187,78 @@ function showToast(msg) {
   showToast._timer = setTimeout(() => t.classList.add('hidden'), 2400);
 }
 
+function getMoveSounds() {
+  if (!state.moveSounds) {
+    state.moveSounds = Object.fromEntries(
+      Object.entries(LICHESS_SOUND_URLS).map(([kind, url]) => {
+        const audio = new Audio(url);
+        audio.preload = 'auto';
+        audio.addEventListener('error', () => {
+          console.warn(`Could not load the Lichess ${kind} sound:`, audio.error);
+        });
+        audio.load();
+        return [kind, audio];
+      }),
+    );
+  }
+  return state.moveSounds;
+}
+
 function playSound(kind) {
   if (!state.soundOn) return;
 
-  if (!state.moveSounds) {
-    state.moveSounds = {
-      move: new Audio(LICHESS_SOUND_URLS.move),
-      capture: new Audio(LICHESS_SOUND_URLS.capture),
-      defeat: new Audio(LICHESS_SOUND_URLS.defeat),
-    };
-  }
-
   try {
-    const source = state.moveSounds[kind] || state.moveSounds.move;
-    const audio = source.cloneNode();
+    const sounds = getMoveSounds();
+    const audio = sounds[kind] || sounds.move;
     audio.volume = 0.82;
-    audio.play().catch(() => {});
+    state.moveSoundsUnlocking.delete(audio);
+    audio.muted = false;
+    audio.pause();
+    if (audio.readyState > 0) audio.currentTime = 0;
+    const playback = audio.play();
+    if (playback) {
+      playback.then(() => state.moveSoundsUnlocked.add(audio)).catch((error) => {
+        console.warn(`Could not play the Lichess ${kind} sound:`, error);
+      });
+    }
   } catch (error) {
     console.warn('Could not play the Lichess chess sound:', error);
   }
 }
 
 function unlockMoveSounds() {
-  if (!state.soundOn || state.moveSoundsUnlocked) return;
-  if (!state.moveSounds) {
-    state.moveSounds = {
-      move: new Audio(LICHESS_SOUND_URLS.move),
-      capture: new Audio(LICHESS_SOUND_URLS.capture),
-      defeat: new Audio(LICHESS_SOUND_URLS.defeat),
-    };
+  if (!state.soundOn) return;
+
+  const sounds = getMoveSounds();
+  for (const [kind, audio] of Object.entries(sounds)) {
+    if (state.moveSoundsUnlocked.has(audio) || state.moveSoundsUnlocking.has(audio)) continue;
+
+    audio.muted = true;
+    let playback;
+    try {
+      playback = audio.play();
+    } catch (error) {
+      audio.muted = false;
+      console.warn(`Could not unlock the Lichess ${kind} sound:`, error);
+      continue;
+    }
+
+    const unlockPromise = Promise.resolve(playback).then(() => {
+      if (state.moveSoundsUnlocking.get(audio) !== unlockPromise) return;
+      audio.pause();
+      if (audio.readyState > 0) audio.currentTime = 0;
+      audio.muted = false;
+      state.moveSoundsUnlocked.add(audio);
+    }).catch((error) => {
+      audio.muted = false;
+      console.warn(`Could not unlock the Lichess ${kind} sound:`, error);
+    }).finally(() => {
+      if (state.moveSoundsUnlocking.get(audio) === unlockPromise) {
+        state.moveSoundsUnlocking.delete(audio);
+      }
+    });
+    state.moveSoundsUnlocking.set(audio, unlockPromise);
   }
-  state.moveSoundsUnlocked = true;
-  const probe = state.moveSounds.move.cloneNode();
-  probe.volume = 0;
-  probe.play().catch(() => { state.moveSoundsUnlocked = false; });
 }
 
 function getBoardAtPly(ply) {
@@ -1411,6 +1450,13 @@ function jumpToPly(ply) {
   }
 }
 
+function navigateToPlyWithSound(ply) {
+  const targetPly = Math.max(0, Math.min(state.history.length, ply));
+  if (targetPly === state.viewPly) return;
+  jumpToPly(targetPly);
+  playSound('move');
+}
+
 function liveRequestIsCurrent(request) {
   return state.liveAnalysisTask === request
     && request.generation === state.liveAnalysisGeneration
@@ -1996,6 +2042,7 @@ function switchMode(mode) {
 }
 
 function bindEvents() {
+  document.addEventListener('pointerdown', unlockMoveSounds, { capture: true });
   el('modePlayBtn').onclick = () => switchMode('play');
   el('modeReviewBtn').onclick = () => switchMode('review');
   el('branchesBtn').onclick = () => {
@@ -2068,10 +2115,10 @@ function bindEvents() {
     showToast(msg);
   };
 
-  el('btnFirst').onclick = () => jumpToPly(0);
-  el('btnPrev').onclick = () => jumpToPly(state.viewPly - 1);
-  el('btnNext').onclick = () => jumpToPly(state.viewPly + 1);
-  el('btnLast').onclick = () => jumpToPly(state.history.length);
+  el('btnFirst').onclick = () => navigateToPlyWithSound(0);
+  el('btnPrev').onclick = () => navigateToPlyWithSound(state.viewPly - 1);
+  el('btnNext').onclick = () => navigateToPlyWithSound(state.viewPly + 1);
+  el('btnLast').onclick = () => navigateToPlyWithSound(state.history.length);
 
   document.addEventListener('keydown', (e) => {
     if (['TEXTAREA', 'INPUT', 'SELECT'].includes(e.target.tagName)) return;
