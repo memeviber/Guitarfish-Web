@@ -509,6 +509,67 @@ fn nonpawn(b: &Board) -> i32 {
 }
 
 #[inline]
+fn total_nonpawn(b: &Board) -> i32 {
+    [Piece::Knight, Piece::Bishop, Piece::Rook, Piece::Queen]
+        .iter()
+        .map(|&p| b.pieces(p).len() as i32 * value(p))
+        .sum()
+}
+
+fn is_drawish_endgame(b: &Board) -> bool {
+    if insufficient(b) {
+        return true;
+    }
+
+    let wq = b.colored_pieces(Color::White, Piece::Queen).len();
+    let bq = b.colored_pieces(Color::Black, Piece::Queen).len();
+    let wr = b.colored_pieces(Color::White, Piece::Rook).len();
+    let br = b.colored_pieces(Color::Black, Piece::Rook).len();
+    let wb = b.colored_pieces(Color::White, Piece::Bishop).len();
+    let bb = b.colored_pieces(Color::Black, Piece::Bishop).len();
+    let wn = b.colored_pieces(Color::White, Piece::Knight).len();
+    let bn = b.colored_pieces(Color::Black, Piece::Knight).len();
+
+    if b.pieces(Piece::Pawn).is_empty() {
+        if wq == 0 && bq == 0 && wr == 0 && br == 0 {
+            if (wb == 0 && bb == 0 && ((wn <= 2 && bn == 0) || (bn <= 2 && wn == 0)))
+                || ((wb + wn) <= 1 && (bb + bn) <= 1)
+            {
+                return true;
+            }
+        } else if wq == 0 && bq == 0 {
+            if wr == 1
+                && br == 1
+                && ((wb + wn <= 1 && bb + bn == 0) || (bb + bn <= 1 && wb + wn == 0))
+            {
+                return true;
+            }
+            if (wr == 1 && br == 0 && wb + wn == 0 && bb + bn == 1)
+                || (br == 1 && wr == 0 && bb + bn == 0 && wb + wn == 1)
+            {
+                return true;
+            }
+        } else if wq == 1 && bq == 1 && wr == 0 && br == 0 && wb + wn + bb + bn == 0 {
+            return true;
+        }
+        return false;
+    }
+
+    if wq == 0 && bq == 0 && wr == 0 && br == 0 && wn == 0 && bn == 0 && wb == 1 && bb == 1 {
+        let bishops = b.pieces(Piece::Bishop).0;
+        let same_color = (bishops & 0xaa55aa55aa55aa55) == 0 || (bishops & 0x55aa55aa55aa55aa) == 0;
+        if !same_color {
+            let wp = b.colored_pieces(Color::White, Piece::Pawn).len() as i32;
+            let bp = b.colored_pieces(Color::Black, Piece::Pawn).len() as i32;
+            if (wp - bp).abs() <= 1 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
 fn rank7_mask(c: Color) -> u64 {
     if c == Color::White {
         0x00FF_0000_0000_0000
@@ -953,6 +1014,7 @@ struct Worker<'a> {
     max_nodes: Option<u64>,
     seldepth: usize,
     selective: bool,
+    root_score: Option<i32>,
     root_moves: Option<Vec<Move>>,
     root_node_counts: [(Move, u64); MAX_MOVES],
     root_node_len: usize,
@@ -977,13 +1039,39 @@ impl<'a> Worker<'a> {
         self.seldepth = self.seldepth.max(ply);
         Ok(())
     }
+
     #[inline]
-    fn draw_score(&self, ply: usize) -> i32 {
+    fn stale_score(&self, ply: usize) -> i32 {
         if self.selective && ply > 0 {
             ((self.nodes & 2) as i32) - 1
         } else {
             0
         }
+    }
+
+    #[inline]
+    fn draw_score(&self, b: &Board, ply: usize) -> i32 {
+        const MAX_TOTAL_NPM: i32 = 6500;
+        let jitter = self.stale_score(ply);
+        if ply == 0 || is_drawish_endgame(b) {
+            return jitter;
+        }
+        let npm = total_nonpawn(b).min(MAX_TOTAL_NPM);
+        if npm == 0 {
+            return jitter;
+        }
+        if let Some(rs) = self.root_score {
+            if rs > 50 {
+                let contempt = ((rs - 50) / 3).clamp(10, 60);
+                let scaled = (contempt * npm) / MAX_TOTAL_NPM;
+                return if (ply & 1) == 0 {
+                    -scaled + jitter
+                } else {
+                    scaled + jitter
+                };
+            }
+        }
+        jitter
     }
     fn repeated(&self, b: &Board) -> bool {
         let index = self.reps.len() - 1;
@@ -1008,7 +1096,10 @@ impl<'a> Worker<'a> {
             if !b.checkers().is_empty() && !has_legal(b) {
                 return Some(-MATE + ply as i32);
             }
-            return Some(self.draw_score(ply));
+            if b.halfmove_clock() >= 100 || insufficient(b) {
+                return Some(self.stale_score(ply));
+            }
+            return Some(self.draw_score(b, ply));
         }
         None
     }
@@ -1191,7 +1282,7 @@ impl<'a> Worker<'a> {
                 return Ok(if check {
                     -MATE + ply as i32
                 } else {
-                    self.draw_score(ply)
+                    self.stale_score(ply)
                 });
             }
             self.stack.sync(b, ply, self.model);
@@ -1230,7 +1321,7 @@ impl<'a> Worker<'a> {
                 return Ok(if has_legal(b) {
                     best
                 } else {
-                    self.draw_score(ply)
+                    self.stale_score(ply)
                 });
             }
             if self.selective
@@ -1249,7 +1340,7 @@ impl<'a> Worker<'a> {
             return Ok(if check {
                 -MATE + ply as i32
             } else {
-                self.draw_score(ply)
+                self.stale_score(ply)
             });
         }
         if check || probe.is_some() {
@@ -1405,7 +1496,7 @@ impl<'a> Worker<'a> {
                 return Ok(if has_legal(b) {
                     (static_eval + beta).div_euclid(2)
                 } else {
-                    self.draw_score(ply)
+                    self.stale_score(ply)
                 });
             }
             if depth <= 3 && static_eval + 180 + 120 * depth < alpha {
@@ -1425,7 +1516,7 @@ impl<'a> Worker<'a> {
                 });
                 if !nmp_skip {
                     if !has_legal(b) {
-                        return Ok(self.draw_score(ply));
+                        return Ok(self.stale_score(ply));
                     }
                     if let Some(nb) = b.null_move() {
                         self.tt.prefetch(nb.hash());
@@ -1764,7 +1855,7 @@ impl<'a> Worker<'a> {
             } else if check {
                 -MATE + ply as i32
             } else {
-                self.draw_score(ply)
+                self.stale_score(ply)
             });
         }
         if excluded.is_none() && !(root && self.root_moves.is_some()) {
@@ -1851,6 +1942,7 @@ fn run_worker(
         max_nodes: limits.nodes,
         seldepth: 0,
         selective: limits.selective,
+        root_score: prev_game_score,
         root_moves: limits.root_moves.clone(),
         root_node_counts: [(EMPTY, 0); MAX_MOVES],
         root_node_len: 0,
@@ -1960,6 +2052,7 @@ fn run_worker(
         };
         last_drop = iter_drop.max(game_drop).max(0);
         previous = score;
+        w.root_score = Some(score);
         completed_depth = d;
         if w.pvlen[0] > 0 && b.is_legal(w.pv[0][0]) {
             best = w.pv[0][0];
@@ -2204,6 +2297,7 @@ mod tests {
             max_nodes: None,
             seldepth: 0,
             selective,
+            root_score: None,
             root_moves: None,
             root_node_counts: [(EMPTY, 0); MAX_MOVES],
             root_node_len: 0,
@@ -2303,5 +2397,76 @@ mod tests {
         assert_eq!(result.score_type, "cp");
         assert_eq!(result.score_value, 17);
         assert_eq!(result.nodes, 1532);
+    }
+
+    #[test]
+    fn theoretical_draws_ignore_contempt() {
+        let model = test_net();
+        let tt = Table::new(1);
+        let mut hist = History::new();
+        let start = Board::default();
+        let mut w = test_worker(&model, &tt, &mut hist, &start, false);
+        w.root_score = Some(400);
+
+        let draw_fens = [
+            "k7/8/8/8/8/8/8/7K w - - 0 1",
+            "k7/8/8/8/8/5N2/8/7K w - - 0 1",
+            "k7/8/8/8/8/4B3/8/7K w - - 0 1",
+            "k7/8/8/8/8/3NN3/8/7K w - - 0 1",
+            "k7/4b3/8/8/8/4B3/8/7K w - - 0 1",
+            "k7/3b4/8/8/8/4B3/8/7K w - - 0 1",
+            "k7/3n4/8/8/8/4B3/8/7K w - - 0 1",
+            "k7/3n4/8/8/8/4N3/8/7K w - - 0 1",
+            "k7/3r4/8/8/8/4R3/8/7K w - - 0 1",
+            "k7/3b4/8/8/8/4R3/8/7K w - - 0 1",
+            "k7/3n4/8/8/8/4R3/8/7K w - - 0 1",
+            "k7/3q4/8/8/8/4Q3/8/7K w - - 0 1",
+            "k7/3b4/8/4p3/4P3/4B3/8/7K w - - 0 1",
+            "k7/3b4/8/8/4P3/4B3/8/7K w - - 0 1",
+        ];
+        for fen in draw_fens {
+            let b: Board = fen.parse().unwrap();
+            assert_eq!(w.draw_score(&b, 1), 0, "odd ply contempt on {fen}");
+            assert_eq!(w.draw_score(&b, 2), 0, "even ply contempt on {fen}");
+        }
+
+        for fen in [
+            "k7/8/8/8/8/3BN3/8/7K w - - 0 1",
+            "k7/3r4/8/8/8/4Q3/8/7K w - - 0 1",
+            "k7/8/8/8/8/4Q3/8/7K b - - 0 1",
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        ] {
+            let b: Board = fen.parse().unwrap();
+            let odd = w.draw_score(&b, 1);
+            let even = w.draw_score(&b, 2);
+            assert!(
+                odd > 0 && even < 0 && odd == -even,
+                "winnable {fen}: {odd}/{even}"
+            );
+        }
+    }
+
+    #[test]
+    fn fifty_move_and_stalemate_never_penalized() {
+        let model = test_net();
+        let tt = Table::new(1);
+        let mut hist = History::new();
+        let b50: Board = "4k3/8/8/8/8/8/8/4K2Q w - - 100 1".parse().unwrap();
+        let mut w = test_worker(&model, &tt, &mut hist, &b50, false);
+        w.root_score = Some(400);
+        w.reps = vec![repetition_key(&b50); 3];
+        assert_eq!(w.terminal(&b50, 1), Some(0));
+        assert_eq!(w.terminal(&b50, 2), Some(0));
+
+        let win: Board = "7k/8/6K1/8/8/8/8/5Q2 w - - 2 1".parse().unwrap();
+        let repetition_score = (60 * total_nonpawn(&win).min(6500)) / 6500;
+        w.reps = vec![repetition_key(&win); 3];
+        assert_eq!(w.terminal(&win, 1), Some(repetition_score));
+        assert_eq!(w.terminal(&win, 2), Some(-repetition_score));
+        w.reps = vec![repetition_key(&win)];
+        assert_eq!(
+            w.search(&win, 2, 0, -INF, INF, true, None).unwrap(),
+            MATE - 1
+        );
     }
 }
